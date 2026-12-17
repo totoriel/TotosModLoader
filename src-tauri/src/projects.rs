@@ -948,12 +948,19 @@ mod tests {
 
     #[test]
     fn reads_build_problems() {
-        let dir = Path::new(r"C:\Users\me\Documents\Silksong Mods\MyMod");
-        let p = parse_problem(
-            r"C:\Users\me\Documents\Silksong Mods\MyMod\MyModPlugin.cs(12,5): error CS1002: ; expected [C:\Users\me\Documents\Silksong Mods\MyMod\MyMod.csproj]",
-            dir,
-        )
-        .unwrap();
+        // MSBuild names files by full path, the way the system writes them.
+        let dir = if cfg!(windows) {
+            Path::new(r"C:\Users\me\Documents\Silksong Mods\MyMod")
+        } else {
+            Path::new("/home/me/Documents/Silksong Mods/MyMod")
+        };
+        let (file, project) = (dir.join("MyModPlugin.cs"), dir.join("MyMod.csproj"));
+        let line = format!(
+            "{}(12,5): error CS1002: ; expected [{}]",
+            file.display(),
+            project.display()
+        );
+        let p = parse_problem(&line, dir).unwrap();
         assert_eq!(p.file.as_deref(), Some("MyModPlugin.cs"));
         assert_eq!((p.line, p.col), (12, 5));
         assert_eq!(p.severity, "error");
@@ -981,10 +988,15 @@ mod tests {
 
     #[test]
     fn keeps_paths_inside_the_project() {
-        let dir = Path::new(r"C:\p");
+        let dir = Path::new("p");
         assert!(inside(dir, "src/Plugin.cs").is_ok());
         assert!(inside(dir, "../secret.txt").is_err());
-        assert!(inside(dir, r"C:\Windows\win.ini").is_err());
+        let elsewhere = if cfg!(windows) {
+            r"C:\Windows\win.ini"
+        } else {
+            "/etc/passwd"
+        };
+        assert!(inside(dir, elsewhere).is_err());
         assert!(inside(dir, "").is_err());
     }
 }
