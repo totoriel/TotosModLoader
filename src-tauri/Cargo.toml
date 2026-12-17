@@ -1,0 +1,53 @@
+[package]
+name = "totos-mod-loader"
+version = "0.1.0"
+description = "Toto's Mod Loader: a mod manager for Hollow Knight: Silksong"
+license = "GPL-3.0-only"
+repository = "https://github.com/totoriel/TotosModLoader"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "totos_mod_loader_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Where Tauri keeps app data, and a message box before the window exists (both already
+# used by Tauri): for moving the data from the folders of the app's old name.
+dirs = "7"
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+# Windows' own TLS (no extra crypto library to build); honors the system proxy.
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "system-proxy"] }
+tokio = { version = "1", features = ["sync", "time"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+base64 = "0.23"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ammonia = "4"
+sha2 = "0.10"
+toml = "1"
+
+[target.'cfg(not(windows))'.dependencies]
+# The .NET SDK for Linux comes as a .tar.gz.
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }

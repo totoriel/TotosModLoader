@@ -1,0 +1,6 @@
+# Pins the Rust version for everyone working on this project.
+# rustup reads this automatically; bump the version deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

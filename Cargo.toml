@@ -1,0 +1,45 @@
+[package]
+name = "totos-mod-loader-ui"
+version = "0.1.0"
+license = "GPL-3.0-only"
+repository = "https://github.com/totoriel/TotosModLoader"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-wasm-bindgen = "0.6"
+console_error_panic_hook = "0.1.7"
+# Already used by Leptos; listed for the DOM APIs the dragging, resizing and the
+# live editor's game picture need.
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "DomRect",
+    "Element",
+    "HtmlElement",
+    "PointerEvent",
+    "Storage",
+    "Url",
+] }
+
+[workspace]
+members = ["src-tauri"]
+
+# Profiles only take effect in the workspace root, so they live here.
+# See https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+# The UI ships as WebAssembly: optimize it for size instead of speed.
+[profile.release.package.totos-mod-loader-ui]
+opt-level = "z"
