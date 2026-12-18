@@ -58,6 +58,21 @@ button {
   height: 100vh;
 }
 
+/* An open mod: its workspace takes the whole window (no sidebar, no page margins). */
+.shell.editing {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.shell.editing .sidebar {
+  display: none;
+}
+
+.shell.editing .content {
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
 /* Sidebar */
 .sidebar {
   display: flex;
@@ -1355,6 +1370,30 @@ button {
   box-shadow: 0 0 8px rgb(74 209 138 / 0.6);
 }
 
+/* Rust on the New mod form: whether it can build, and what to add. */
+.rust-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.rust-setup .hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.rust-setup .hint.one-line {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .setup-card {
   display: flex;
   align-items: center;
@@ -1467,17 +1506,7 @@ button {
   width: 100%;
 }
 
-/* Workspace */
-.workspace {
-  display: grid;
-  /* minmax(0, …) keeps a long toolbar from widening the whole workspace. */
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) 230px;
-  gap: 10px;
-  height: calc(100vh - 80px);
-  margin: -16px -24px;
-}
-
+/* The live editor on its own (Create page): title bar */
 .ws-bar {
   display: flex;
   align-items: center;
@@ -1503,54 +1532,289 @@ button {
   text-overflow: ellipsis;
 }
 
-.ws-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.ws-divider {
-  width: 1px;
-  height: 22px;
-  margin: 0 4px;
-  background: var(--border);
-}
-
-.button.active-tool {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.ws-body {
+/* Workspace: an open mod, laid out like a game engine's editor over the whole window */
+.workspace {
   display: grid;
-  grid-template-columns: 230px minmax(0, 1fr);
-  min-height: 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: #12151b;
+  /* minmax(0, …) keeps long content from widening the window. */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  background: var(--bg);
 }
 
-.ws-files {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  border-right: 1px solid var(--border);
+/* Top bar: menus on the left, main screens in the middle, run buttons on the right */
+.ws-top {
+  display: grid;
+  /* The right side never wraps: it takes the room it needs (the debugger's chip). */
+  grid-template-columns: minmax(0, 1fr) auto minmax(min-content, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 0 10px 0 6px;
+  border-bottom: 1px solid var(--border);
   background: var(--sidebar);
 }
 
-.ws-files-head {
+.ws-top-left {
   display: flex;
   align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ws-leave {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ws-leave:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.ws-project {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin-right: 4px;
+  padding: 0 10px;
+  border-left: 1px solid var(--border);
+}
+
+.ws-project-name {
+  font-size: 14px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.ws-project-meta {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Menus (Mod, Help), above the backdrop that closes them */
+.ws-menus {
+  position: relative;
+  z-index: 15;
+  display: flex;
+  flex-shrink: 0;
+  gap: 2px;
+}
+
+.ws-menu {
+  position: relative;
+}
+
+.ws-menu-button {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ws-menu-button:hover,
+.ws-menu-button.open {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  padding: 6px;
+  box-shadow: 0 16px 40px rgb(0 0 0 / 0.5);
+}
+
+.menu-item {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menu-item:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.menu-item:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.menu-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border);
+}
+
+.menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 14;
+}
+
+.ws-screens {
+  display: flex;
+  gap: 4px;
+}
+
+.ws-screen-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ws-screen-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.ws-screen-tab.on {
+  background: var(--accent-soft);
+  color: #c9c1ff;
+}
+
+.ws-icon {
+  display: inline-flex;
+}
+
+.ws-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ws-icon.solid svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+  stroke: none;
+}
+
+.ws-run {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.ws-run > * {
+  flex-shrink: 0;
+}
+
+.ws-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Docks on the left and right; the main screen over its panel in the middle */
+.ws-main {
+  display: grid;
+  min-height: 0;
+  padding: 6px;
+}
+
+.dock,
+.ws-center {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-panel,
+.dock-right,
+.ws-screen {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--sidebar);
+}
+
+.ws-screen {
+  position: relative;
+  background: #12151b;
+}
+
+.ws-screen > * {
+  position: absolute;
+  inset: 0;
+}
+
+.ws-game {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.ws-screen > .publish-view {
+  padding: 18px 20px;
+}
+
+.dock-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
   justify-content: space-between;
-  padding: 8px 8px 8px 14px;
+  min-height: 36px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--border);
   color: var(--text-faint);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+/* The live editor's tree and inspector, docked */
+.dock .live-tree,
+.dock .live-inspector {
+  flex: 1;
+  border: 0;
+}
+
+.ws-files .new-file {
+  padding-top: 8px;
 }
 
 .new-file {
@@ -1601,6 +1865,18 @@ button {
 
 .tree-icon.ext-cs {
   color: #7fc8ff;
+}
+
+.tree-icon.ext-lua {
+  color: #9d90f8;
+}
+
+.tree-icon.ext-py {
+  color: #f2c94c;
+}
+
+.tree-icon.ext-rs {
+  color: #e67e40;
 }
 
 .tree-icon.ext-md {
@@ -1719,7 +1995,7 @@ button {
   min-height: 0;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 8px;
   background: #12151b;
 }
 
@@ -1878,10 +2154,6 @@ button {
   user-select: none;
 }
 
-.ws-body .splitter.columns {
-  margin: 0 -4px;
-}
-
 /* Code suggestions status, at the end of the tab bar */
 .code-status {
   display: flex;
@@ -1962,7 +2234,6 @@ button {
 
 /* Publish */
 .publish-view {
-  grid-row: 2 / 5;
   min-height: 0;
   overflow-y: auto;
 }
@@ -2495,10 +2766,6 @@ button {
   color: var(--text);
 }
 
-.ws-live {
-  min-height: 0;
-}
-
 .explorer {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -2583,6 +2850,16 @@ button {
   text-transform: none;
 }
 
+/* The Interface group (every canvas) leads the tree. */
+.live-scene.interface {
+  margin-top: 2px;
+  color: #b9b0fb;
+}
+
+.live-scene.interface:hover {
+  color: var(--text);
+}
+
 .live-row {
   display: flex;
   align-items: center;
@@ -2625,25 +2902,32 @@ button {
   color: var(--text);
 }
 
-.live-icon {
+/* Godot's editor icons (public/icons/godot), at their own 16 px. */
+.gd-icon {
   flex-shrink: 0;
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
-  background: var(--text-faint);
+  width: 16px;
+  height: 16px;
+  user-select: none;
 }
 
-.live-icon.icon-canvas { background: #8b7cf6; }
-.live-icon.icon-ui { background: #6f7fa6; border-radius: 1px; }
-.live-icon.icon-text { background: #e8eaef; }
-.live-icon.icon-image { background: #5fb3d9; }
-.live-icon.icon-button { background: #e46fa7; }
-.live-icon.icon-camera { background: #f0c070; }
-.live-icon.icon-light { background: #f5e08a; border-radius: 50%; }
-.live-icon.icon-audio { background: #7fd1a8; border-radius: 50%; }
-.live-icon.icon-particles { background: #f09a70; border-radius: 50%; }
-.live-icon.icon-sprite { background: #4ad18a; }
-.live-icon.icon-collider { background: transparent; border: 1px solid #4ad18a; }
+/* Godot's fold arrows. */
+.gd-arrow {
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: 0 auto;
+  opacity: 0.75;
+  user-select: none;
+}
+
+.live-arrow:not(.empty):hover .gd-arrow,
+.insp-arrow:hover .gd-arrow {
+  opacity: 1;
+}
+
+.live-row.hidden-object .gd-icon {
+  opacity: 0.5;
+}
 
 .live-name {
   flex: 1;
@@ -2802,6 +3086,7 @@ button {
 }
 
 .live-view {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2828,6 +3113,41 @@ button {
   cursor: move;
 }
 
+/* The editing copy: dragging empty space looks around. */
+.live-stage.looking {
+  cursor: grab;
+}
+
+.live-stage.looking:active {
+  cursor: grabbing;
+}
+
+/* The editing view couldn't open: what happened, over the played game's picture. */
+.live-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgb(20 22 28 / 0.92);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.4);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  transform: translateX(-50%);
+}
+
+.live-banner .button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .live-frame {
   display: block;
   width: 100%;
@@ -2841,6 +3161,108 @@ button {
   border-radius: 2px;
   box-shadow: 0 0 0 1px rgb(0 0 0 / 0.6), 0 0 18px rgb(139 124 246 / 0.45);
   pointer-events: none;
+}
+
+/* What's hovered in the right-click list. */
+.live-hover {
+  position: absolute;
+  border: 2px dashed var(--accent-2);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.6);
+  background: rgb(228 111 167 / 0.12);
+  pointer-events: none;
+}
+
+/* Right-click on the picture: everything under the pointer. */
+.under-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+}
+
+.under-menu {
+  position: fixed;
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  width: 290px;
+  min-height: 0;
+  padding: 6px;
+  overflow-y: auto;
+  box-shadow: 0 16px 40px rgb(0 0 0 / 0.5);
+  outline: none;
+}
+
+.under-title {
+  margin: 2px 8px 4px;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.under-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.under-note {
+  margin: 4px 8px 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.under-group {
+  margin: 6px 8px 2px;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.under-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.under-item:hover,
+.under-item:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+  outline: none;
+}
+
+.under-item.selected {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.under-name {
+  flex-shrink: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.under-parent {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .live-loading {
@@ -2884,19 +3306,47 @@ button {
   box-shadow: 0 0 30px rgb(139 124 246 / 0.25);
 }
 
+.live-waiting-icon.opening {
+  animation: opening 1.6s ease-in-out infinite;
+}
+
+@keyframes opening {
+  50% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-waiting-icon.opening {
+    animation: none;
+  }
+}
+
 .live-help {
   margin: 0;
   padding: 6px 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   border-top: 1px solid var(--border);
   text-align: center;
+  /* Wraps (evenly) rather than hiding how to use the picture. */
+  text-wrap: balance;
 }
 
 .live-inspector {
-  overflow-y: auto;
   border-left: 1px solid var(--border);
+}
+
+.live-inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.live-tree-empty {
+  margin: 0;
+  padding: 10px 14px;
+  color: var(--text-faint);
+  font-size: 12.5px;
 }
 
 .live-empty {
@@ -3187,6 +3637,185 @@ textarea.input.tiny {
   overflow: auto;
 }
 
+/* The Lua debugger (Lua mods) */
+.ws-paused {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 6px;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid rgb(240 192 112 / 0.4);
+  border-radius: 999px;
+  background: rgb(240 192 112 / 0.1);
+  color: #f0c070;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.ws-paused-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f0c070;
+}
+
+.count.paused {
+  background: rgb(240 192 112 / 0.18);
+  color: #f0c070;
+}
+
+.ws-panel-body > .ws-debugger {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.debug-controls {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.debug-where {
+  margin-right: auto;
+  font-size: 13px;
+}
+
+.debug-columns {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  min-height: 0;
+}
+
+.debug-columns.three {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.2fr);
+}
+
+.debug-watch {
+  padding: 6px 12px;
+}
+
+.debug-unwatch {
+  margin-left: auto;
+}
+
+.debug-columns > section {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.debug-columns > section + section {
+  border-left: 1px solid var(--border);
+}
+
+.debug-columns h4 {
+  margin: 2px 12px 6px;
+  color: var(--text-faint);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.debug-frame {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 4px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.debug-frame:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.debug-local {
+  display: flex;
+  gap: 12px;
+  padding: 3px 12px;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.debug-name {
+  flex-shrink: 0;
+  min-width: 90px;
+  color: #9fc0ff;
+}
+
+.debug-value {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The Lua console (Lua mods): lines above, the prompt below. */
+.ws-panel-body > .ws-console {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.console-lines {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.console-line {
+  padding: 1px 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.console-line.typed {
+  margin-top: 4px;
+  color: #b9b0fb;
+}
+
+.console-line.warning {
+  color: #f0c070;
+}
+
+.console-line.error {
+  color: #f6a5a5;
+}
+
+.console-input {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.console-prompt {
+  color: #b9b0fb;
+  font-family: "Cascadia Mono", Consolas, monospace;
+}
+
+.console-input .input {
+  flex: 1;
+  font-family: "Cascadia Mono", Consolas, monospace;
+}
+
 .changes-head {
   display: flex;
   align-items: center;
@@ -3241,4 +3870,352 @@ textarea.input.tiny {
 
 .live-card > div {
   flex: 1;
+}
+
+/* --- Local / Remote, Godot-style nodes, rooms --- */
+
+/* The Local/Remote switch at the top of the Scene dock, as in Godot. */
+.copy-switch {
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.copy-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.copy-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.5;
+}
+
+.copy-switch button.live .copy-dot {
+  background: #4ad18a;
+  opacity: 1;
+  box-shadow: 0 0 6px rgb(74 209 138 / 0.6);
+}
+
+/* The eye: Godot's, shown on hover, always when hidden. */
+.live-eye {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0;
+}
+
+.live-eye .gd-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.live-eye.off .gd-icon {
+  opacity: 0.6;
+}
+
+/* A component shown as a child node. */
+.live-row.part .live-name {
+  color: var(--text-muted);
+}
+
+.live-row.part.selected .live-name {
+  color: var(--text);
+}
+
+/* The script icon on a node with the game's code on it. */
+.gd-script {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.gd-script .gd-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.live-scene.room .live-scene-name,
+.live-scene.autoload .live-scene-name {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+}
+
+.live-scene.room {
+  color: var(--text-muted);
+}
+
+/* Godot's inspector: a section per class, groups inside. */
+.gd-class {
+  border-bottom: 1px solid var(--border);
+}
+
+.gd-class-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  background: rgb(139 124 246 / 0.08);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+  user-select: none;
+}
+
+.gd-group {
+  padding: 2px 0 6px;
+}
+
+.gd-group-name {
+  margin: 6px 12px 2px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.insp-head .chip.gd-type {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.insp-head > .gd-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.gd-script-section .insp-comp-head {
+  color: #b9b0fb;
+}
+
+.gd-unity {
+  border-bottom: 1px solid var(--border);
+}
+
+.gd-unity > summary {
+  padding: 8px 12px;
+  color: var(--text-faint);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  user-select: none;
+}
+
+.gd-unity[open] > summary {
+  color: var(--text-muted);
+}
+
+/* Rooms: every room of the game, by area. */
+.live-rooms {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.live-rooms-bar {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 8px 8px 4px;
+}
+
+.live-rooms-bar .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.live-rooms-bar .select {
+  max-width: 48%;
+}
+
+.live-rooms-list {
+  flex: 1;
+  min-height: 0;
+  padding: 2px 0 10px;
+  overflow: auto;
+}
+
+.room-zone {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-align: left;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.room-zone:hover {
+  color: var(--text-muted);
+}
+
+.room-zone-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 25px;
+  padding: 2px 10px 2px 30px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.room-row.title {
+  padding-left: 12px;
+}
+
+.room-row:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.room-row.current {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.room-changed {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Rooms opened as tabs above the picture, like Godot's scene tabs. */
+.room-tabs {
+  display: flex;
+  min-height: 30px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: #0f1217;
+}
+
+.room-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 12px;
+  border-right: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.room-tab:hover {
+  color: var(--text);
+}
+
+.room-tab.on {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  background: #12151b;
+  color: var(--text);
+}
+
+/* The toolbar gets the room tabs under it (placed by row: the tabs come and go). */
+.live-center {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.live-center > .live-toolbar { grid-row: 1; }
+.live-center > .room-tabs { grid-row: 2; }
+.live-center > .live-view { grid-row: 3; }
+.live-center > .live-help { grid-row: 4; }
+
+/* Tabs in a dock's head (Files / Rooms). */
+.dock-tabs {
+  display: flex;
+  gap: 2px;
+  align-self: stretch;
+}
+
+.dock-tabs button {
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.dock-tabs button:hover {
+  color: var(--text-muted);
+}
+
+.dock-tabs button.on {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  color: var(--text);
+}
+
+.ws-rooms,
+.ws-files-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ws-files-body {
+  overflow: auto;
+}
+
+/* The standalone live editor: the tree over the rooms. */
+.live-left {
+  display: grid;
+  grid-template-rows: minmax(0, 3fr) auto minmax(0, 2fr);
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+}
+
+.live-left .live-tree {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 0;
+}
+
+.insp-arrow {
+  display: inline-flex;
+  align-items: center;
+}
+
+.insp-arrow .gd-arrow {
+  width: 10px;
+  height: 10px;
 }

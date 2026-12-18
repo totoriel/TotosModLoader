@@ -71,7 +71,13 @@ pub fn App() -> impl IntoView {
     });
 
     view! {
-        <div class="shell">
+        // An open mod's workspace takes the whole window, like a game engine's editor.
+        <div
+            class="shell"
+            class:editing=move || {
+                state.editing.get() && page.get() == Page::Create && state.current_page().is_none()
+            }
+        >
             <Sidebar page=page version=version/>
             <main class="content">
                 // Kept (hidden) under a mod page, so Back returns to the same search and scroll.

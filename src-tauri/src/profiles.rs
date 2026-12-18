@@ -84,6 +84,27 @@ impl Profile {
         })
     }
 
+    /// The launcher's own profile for the editor's copy of the game (the live editor's
+    /// Local view): just BepInEx and the live editor, never a mod, so a mod being built
+    /// is never locked by it. Kept apart from the user's profiles (not listed).
+    pub fn editor(app: &AppHandle) -> Result<Self, String> {
+        let dir = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|e| format!("Couldn't find the launcher's data folder: {e}"))?
+            .join("editor-profile");
+        fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the editor's profile: {e}"))?;
+        let manifest = fs::read_to_string(dir.join(MANIFEST))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            name: "Editor".to_owned(),
+            dir,
+            manifest,
+        })
+    }
+
     /// The profile that Play and installs use (creating "Default" the first time).
     pub fn active(app: &AppHandle) -> Result<Self, String> {
         Self::open(app, &active_name(app)?)

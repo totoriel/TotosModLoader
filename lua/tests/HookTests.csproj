@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Checks the Lua runtime's hooks (before/after) outside the game, on .NET Framework
+    with the same HarmonyX and MoonSharp the game uses. Windows only: `dotnet run` here.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="HarmonyX" Version="2.9.0" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="MoonSharp" Version="2.0.0" ExcludeAssets="all" GeneratePathProperty="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="MoonSharp.Interpreter">
+      <HintPath>$(PkgMoonSharp)\lib\net40-client\MoonSharp.Interpreter.dll</HintPath>
+    </Reference>
+    <!-- The parts of the runtime that don't need Unity. -->
+    <Compile Include="../../shared/Types.cs;../../shared/Hooks.cs;../../shared/Symbols.cs;../Values.cs;../LuaHooks.cs;../Delegates.cs;../Routines.cs;../Compat.cs;../Debugger.cs" />
+  </ItemGroup>
+</Project>

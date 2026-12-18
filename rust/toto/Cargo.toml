@@ -1,0 +1,15 @@
+[package]
+name = "toto"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Write Hollow Knight: Silksong mods in Rust, for Toto's Mod Loader's Rust runtime."
+repository = "https://github.com/totoriel/TotosModLoader"
+# Every Rust mod has this crate compiled into it, so it uses the same terms as Rust's own
+# standard library: mods can use any license they like.
+license = "MIT OR Apache-2.0"
+
+# Not part of the launcher's workspace: mods build it for WebAssembly on its own.
+[workspace]
+
+[dependencies]

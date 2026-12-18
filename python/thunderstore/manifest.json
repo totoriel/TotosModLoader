@@ -1,0 +1,9 @@
+{
+  "name": "PythonRuntime",
+  "version_number": "1.0.0",
+  "website_url": "https://github.com/totoriel/TotosModLoader",
+  "description": "Runs Silksong mods written in Python. Mod managers install it with any Python mod; you don't need to install it by hand.",
+  "dependencies": [
+    "silksong_modding-BepInExPack_Silksong-1.0.3"
+  ]
+}

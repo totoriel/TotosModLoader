@@ -6,18 +6,20 @@ use leptos::{ev::SubmitEvent, prelude::*, task::spawn_local};
 use crate::{
     components::PageHeader,
     format,
-    ipc::{self, EditsView, ProjectInfo, SdkStatus},
+    ipc::{self, EditsView, ProjectInfo, RustStatus, SdkStatus},
     pages::{live_editor::LiveEditor, workspace::Workspace},
     state::AppState,
 };
 
-const BEPINEX_DOCS: &str = "https://docs.bepinex.dev/articles/dev_guide/plugin_tutorial/index.html";
-const HARMONY_DOCS: &str = "https://harmony.pardeike.net/articles/intro.html";
+pub(crate) const BEPINEX_DOCS: &str =
+    "https://docs.bepinex.dev/articles/dev_guide/plugin_tutorial/index.html";
+pub(crate) const HARMONY_DOCS: &str = "https://harmony.pardeike.net/articles/intro.html";
 
 #[component]
 pub fn CreatePage(#[prop(into)] visible: Signal<bool>) -> impl IntoView {
     let state = AppState::get();
     let sdk = RwSignal::new(None::<SdkStatus>);
+    let rust = RwSignal::new(None::<RustStatus>);
     let projects = RwSignal::new(None::<Vec<ProjectInfo>>);
     let open = RwSignal::new(None::<ProjectInfo>);
     let exploring = RwSignal::new(false);
@@ -26,6 +28,9 @@ pub fn CreatePage(#[prop(into)] visible: Signal<bool>) -> impl IntoView {
         spawn_local(async move {
             if let Ok(status) = ipc::modding_status().await {
                 sdk.set(Some(status));
+            }
+            if let Ok(status) = ipc::rust_status().await {
+                rust.set(Some(status));
             }
             match ipc::list_projects().await {
                 Ok(list) => projects.set(Some(list)),
@@ -41,16 +46,18 @@ pub fn CreatePage(#[prop(into)] visible: Signal<bool>) -> impl IntoView {
         }
     });
 
-    move || match (open_id.get(), exploring.get()) {
+    move || {
+        match (open_id.get(), exploring.get()) {
         (Some(_), _) => {
             let project = open.get_untracked().expect("open_id is Some");
             view! { <Workspace project=project open=open visible=visible/> }.into_any()
         }
         (None, true) => view! { <LiveExplorer exploring=exploring visible=visible/> }.into_any(),
         (None, false) => {
-            view! { <CreateHome sdk=sdk projects=projects open=open exploring=exploring/> }
+            view! { <CreateHome sdk=sdk rust=rust projects=projects open=open exploring=exploring/> }
                 .into_any()
         }
+    }
     }
 }
 
@@ -69,7 +76,7 @@ fn LiveExplorer(exploring: RwSignal<bool>, #[prop(into)] visible: Signal<bool>) 
                     <h2>"Live editor"</h2>
                     <span class="hint">
                         {move || format!(
-                            "The game running with “{}”. Changes here last until the game closes; to keep them, make them in your mod's Live game tab.",
+                            "Local: the editor's own copy of the game, any room. Remote: the game running with “{}”. Changes here aren't kept; to keep them, make them on your mod's Game screen.",
                             profile.get()
                         )}
                     </span>
@@ -90,6 +97,7 @@ fn LiveExplorer(exploring: RwSignal<bool>, #[prop(into)] visible: Signal<bool>) 
 #[component]
 fn CreateHome(
     sdk: RwSignal<Option<SdkStatus>>,
+    rust: RwSignal<Option<RustStatus>>,
     projects: RwSignal<Option<Vec<ProjectInfo>>>,
     open: RwSignal<Option<ProjectInfo>>,
     exploring: RwSignal<bool>,
@@ -99,6 +107,12 @@ fn CreateHome(
     let author = RwSignal::new(String::new());
     let description = RwSignal::new(String::new());
     let hook_style = RwSignal::new("harmony".to_owned());
+    // Lua first: nothing to set up, and changes show in the running game.
+    let language = RwSignal::new("lua".to_owned());
+    // Lua and Python: scripts, with nothing to compile. Rust compiles with its own tools.
+    let is_script = move || language.with(|l| l != "csharp");
+    let is_rust = move || language.with(|l| l == "rust");
+    let rust_ready = move || rust.with(|r| r.as_ref().is_some_and(|r| r.ready));
     let creating = RwSignal::new(false);
 
     // Suggest the author name used last time.
@@ -142,9 +156,28 @@ fn CreateHome(
         let a = author.get();
         (!a.is_empty() && !identifier(&a)).then_some("Use only letters, numbers and _.")
     };
+    let set_up_rust = move |_| {
+        state.run_as("Setting up Rust…", move || async move {
+            state.rust_setup.set(None);
+            let status = ipc::setup_rust().await;
+            state.rust_setup.set(None);
+            let status = status?;
+            let version = status.version.clone().unwrap_or_default();
+            let ready = status.ready;
+            rust.set(Some(status));
+            if ready {
+                Ok(format!("Rust {version} is ready for mods."))
+            } else {
+                Err("Rust still can't build for WebAssembly. Try again, or add the wasm32-unknown-unknown target yourself.".to_owned())
+            }
+        })
+    };
     let can_create = move || {
-        sdk.with(|s| s.as_ref().is_some_and(|s| s.ready))
-            && !name.with(String::is_empty)
+        (if is_rust() {
+            rust_ready()
+        } else {
+            is_script() || sdk.with(|s| s.as_ref().is_some_and(|s| s.ready))
+        }) && !name.with(String::is_empty)
             && !author.with(String::is_empty)
             && name_problem().is_none()
             && author_problem().is_none()
@@ -154,24 +187,31 @@ fn CreateHome(
 
     let create = move |ev: SubmitEvent| {
         ev.prevent_default();
-        let (n, a, d, h) = (
+        let (n, a, d, h, l) = (
             name.get_untracked(),
             author.get_untracked(),
             description.get_untracked(),
             hook_style.get_untracked(),
+            language.get_untracked(),
         );
         state.dotnet_output.set(Vec::new());
         creating.set(true);
         state.run_as("Creating your mod…", move || async move {
-            let result = ipc::create_project(&n, &a, &d, &h).await;
+            let result = ipc::create_project(&n, &a, &d, &h, &l).await;
             creating.set(false);
             let info = result?;
             name.set(String::new());
             description.set(String::new());
             open.set(Some(info.clone()));
             Ok(format!(
-                "Created {}. Its code is in Documents › Silksong Mods › {}.",
-                info.name, info.id
+                "Created {}. Its {} in Documents › Silksong Mods › {}.",
+                info.name,
+                if info.is_script() {
+                    "scripts are"
+                } else {
+                    "code is"
+                },
+                info.id
             ))
         });
     };
@@ -207,10 +247,11 @@ fn CreateHome(
                 view! {
                     <section class="card setup-card">
                         <div class="setup-text">
-                            <h2>"One-time setup"</h2>
+                            <h2>"One-time setup for C# mods"</h2>
                             <p>
-                                "Building mods needs Microsoft's free .NET 10 SDK. The launcher downloads the official one for you "
-                                "(about 290 MB) into its own folder, checks it against Microsoft's checksum, and nothing else on your PC changes."
+                                "C# mods need Microsoft's free .NET 10 SDK to build. The launcher downloads the official one for you "
+                                "(about 290 MB) into its own folder, checks it against Microsoft's checksum, and nothing else on your PC changes. "
+                                "Lua, Python and Rust mods don't need it."
                             </p>
                             {move || {
                                 state.setup_progress.get().map(|p| {
@@ -261,6 +302,7 @@ fn CreateHome(
                                                 <div class="mod-body">
                                                     <div class="mod-heading">
                                                         <h3>{p.name.replace('_', " ")}</h3>
+                                                        <span class="chip">{p.language_name()}</span>
                                                         <span class="mod-owner">{format!("v{} · by {}", p.version, p.team)}</span>
                                                     </div>
                                                     <p class="mod-desc one-line">{p.description.clone()}</p>
@@ -289,11 +331,18 @@ fn CreateHome(
                 <section class="card learn-card">
                     <h3>"New to modding?"</h3>
                     <p class="setting-help">
-                        "Mods are small C# programs that BepInEx loads into the game. Your mod's "
-                        <code>"Awake"</code>
-                        " method runs when the game starts; from there you change how the game behaves, usually by "
-                        "“patching” the game's own methods with Harmony. Press Test in game to try your mod: it builds, "
-                        "goes into its own test profile, and the game starts with it."
+                        "A Lua or Python mod is a script: "
+                        <code>"main.lua"</code>
+                        " or "
+                        <code>"main.py"</code>
+                        " runs when the game starts, and functions like "
+                        <code>"on_key"</code>
+                        ", "
+                        <code>"find"</code>
+                        " and "
+                        <code>"before"</code>
+                        " let it react to the game and change it. A Rust mod has the same functions, compiled. A C# mod is a program BepInEx loads; it usually “patches” the game's "
+                        "own methods with Harmony. Either way, Test in game puts your mod in its own test profile and starts the game with it."
                     </p>
                     <div class="setting-actions">
                         <button class="link-row inline" on:click=learn(BEPINEX_DOCS)>"BepInEx plugin tutorial ↗"</button>
@@ -304,7 +353,26 @@ fn CreateHome(
 
             <form class="card form-card new-mod" on:submit=create>
                 <h2>"New mod"</h2>
-                <p class="setting-help">"Made from the community's official Silksong mod template."</p>
+                <label class="field">
+                    <span class="field-label">"Language"</span>
+                    <select class="select" on:change=move |ev| language.set(event_target_value(&ev))>
+                        <option value="lua" selected=true>"Lua: simple, nothing to set up"</option>
+                        <option value="python">"Python: popular, nothing to set up"</option>
+                        <option value="rust">"Rust: fast and safe (needs Rust)"</option>
+                        <option value="csharp">"C#: full power (needs .NET)"</option>
+                    </select>
+                    <span class="hint">
+                        {move || match language.get().as_str() {
+                            "lua" => "A small language that's quick to learn. The game runs your scripts as they are; while it runs, each change you save shows up in it.",
+                            "python" => "Python 3 (IronPython 3.4). The game runs your scripts as they are; while it runs, each change you save shows up in it.",
+                            "rust" => "Compiled to WebAssembly, with rust-analyzer's suggestions. While the game runs, each change you save is built and goes straight into it.",
+                            _ => "Made from the community's official Silksong mod template, and built with .NET.",
+                        }}
+                    </span>
+                    <Show when=is_rust>
+                        <RustSetup rust=rust set_up=set_up_rust/>
+                    </Show>
+                </label>
                 <label class="field">
                     <span class="field-label">"Mod name"</span>
                     <input
@@ -340,20 +408,91 @@ fn CreateHome(
                     ></textarea>
                     <span class="hint">{move || format!("{} / 250", description.with(|d| d.chars().count()))}</span>
                 </label>
-                <label class="field">
-                    <span class="field-label">"How it changes the game"</span>
-                    <select class="select" on:change=move |ev| hook_style.set(event_target_value(&ev))>
-                        <option value="harmony" selected=true>"Harmony (recommended for beginners)"</option>
-                        <option value="monodetour">"MonoDetour (advanced)"</option>
-                    </select>
-                </label>
+                <Show when=move || !is_script()>
+                    <label class="field">
+                        <span class="field-label">"How it changes the game"</span>
+                        <select class="select" on:change=move |ev| hook_style.set(event_target_value(&ev))>
+                            <option value="harmony" selected=true>"Harmony (recommended for beginners)"</option>
+                            <option value="monodetour">"MonoDetour (advanced)"</option>
+                        </select>
+                    </label>
+                </Show>
                 <button class="button primary" type="submit" disabled=move || !can_create()>
                     {move || if creating.get() { "Creating…" } else { "Create mod" }}
                 </button>
-                <Show when=move || creating.get()>
+                <Show when=move || creating.get() && !is_script()>
                     <pre class="output small">{move || state.dotnet_output.with(|l| l.join("\n"))}</pre>
                 </Show>
             </form>
         </div>
+    }
+}
+
+/// Whether Rust can build mods here, and a button for what's missing.
+#[component]
+fn RustSetup(
+    rust: RwSignal<Option<RustStatus>>,
+    set_up: impl Fn(leptos::ev::MouseEvent) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let state = AppState::get();
+    move || {
+        let Some(status) = rust.get() else {
+            return view! { <p class="hint">"Looking for Rust…"</p> }.into_any();
+        };
+        let source = if status.source.as_deref() == Some("launcher") {
+            "set up by the launcher"
+        } else {
+            "already on this PC"
+        };
+        let version = status.version.clone().unwrap_or_default();
+        let (text, button): (String, Option<&'static str>) = if status.ready && status.analyzer {
+            (format!("Ready: Rust {version} ({source})."), None)
+        } else if status.ready {
+            (
+                format!(
+                    "Ready: Rust {version} ({source}). Code suggestions also need rust-analyzer."
+                ),
+                status.rustup.then_some("Add rust-analyzer"),
+            )
+        } else if status.needs_target && status.rustup {
+            (
+                format!(
+                    "Rust {version} is on this PC, but can't build for WebAssembly yet. The launcher can add that (and rust-analyzer, for suggestions) with your rustup."
+                ),
+                Some("Add WebAssembly to Rust"),
+            )
+        } else if status.needs_target {
+            (
+                format!(
+                    "Rust {version} is on this PC without rustup, so the launcher can't add WebAssembly to it. Add the wasm32-unknown-unknown target, or uninstall it and let the launcher install its own."
+                ),
+                None,
+            )
+        } else {
+            (
+                "Rust mods need Rust. The launcher can install it for you with the official rustup (about 150 MB): into its own folder, and nothing else on your PC changes.".to_owned(),
+                Some("Install Rust"),
+            )
+        };
+        view! {
+            <div class="rust-setup">
+                <p class="hint">
+                    {status.ready.then(|| view! { <span class="dot-ok"></span> })}
+                    {text}
+                </p>
+                {button.map(|label| view! {
+                    <button
+                        class="button small"
+                        type="button"
+                        disabled=move || state.busy.get()
+                        on:click=set_up
+                    >
+                        {label}
+                    </button>
+                })}
+                {move || state.rust_setup.get().map(|line| view! { <p class="hint one-line">{line}</p> })}
+            </div>
+        }
+        .into_any()
     }
 }

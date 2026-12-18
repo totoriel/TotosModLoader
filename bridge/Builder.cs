@@ -19,6 +19,13 @@ namespace TotosModLoader.LiveEditor
 
         public static bool IsMade(GameObject go) => Made.Contains(go.GetInstanceID());
 
+        /// <summary>Counts an object as added in the live editor (so it can be renamed or deleted).</summary>
+        public static GameObject MarkMade(GameObject go)
+        {
+            Made.Add(go.GetInstanceID());
+            return go;
+        }
+
         public static Dictionary<string, object> Create(Dictionary<string, object> args)
         {
             string kind = Json.Str(args, "kind");

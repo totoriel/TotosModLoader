@@ -93,6 +93,7 @@ namespace TotosModLoader.LiveEditor
                 nth[type] = index + 1;
                 components.Add(Describe(c, index, all));
             }
+            var canvas = Hierarchy.TopCanvas(go);
             return new Dictionary<string, object>
             {
                 ["id"] = Hierarchy.Id(go),
@@ -104,7 +105,10 @@ namespace TotosModLoader.LiveEditor
                 ["layer"] = LayerMask.LayerToName(go.layer),
                 ["made"] = Builder.IsMade(go),
                 ["ancestors"] = Hierarchy.Ancestors(go),
+                // Where the tree's Interface group has it.
+                ["canvas"] = canvas != null ? (object)Hierarchy.Id(canvas.gameObject) : null,
                 ["components"] = components,
+                ["godot"] = GodotNodes.Json(go),
             };
         }
 

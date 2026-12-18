@@ -91,11 +91,54 @@ pub fn prepare_game_folder(
         .map_err(|e| format!("Couldn't add steam_appid.txt to the game folder: {e}"))
 }
 
+/// `steam_appid.txt` in the game folder lets a Steam copy run when it's started by its
+/// program rather than by Steam (Steam would otherwise restart it through itself).
+pub fn steam_app_id(game_dir: &Path) -> Result<(), String> {
+    let file = game_dir.join("steam_appid.txt");
+    if file.exists() {
+        return Ok(());
+    }
+    fs::write(&file, game::STEAM_APP_ID.to_string())
+        .map_err(|e| format!("Couldn't add steam_appid.txt to the game folder: {e}"))
+}
+
+/// The game's program itself (never through Steam, which won't start a second copy),
+/// with `profile`'s BepInEx: how the editing copy starts (editing.rs).
+#[cfg(windows)]
+pub fn direct_command(store: Store, game_dir: &Path, profile: &Profile) -> Result<Command, String> {
+    if store == Store::Steam {
+        steam_app_id(game_dir)?;
+    }
+    let exe = game::find_exe(game_dir).ok_or("Can't find the game's .exe in its folder.")?;
+    let mut command = Command::new(exe);
+    command
+        .current_dir(game_dir)
+        .args(doorstop_args(Some(&profile.preloader())));
+    Ok(command)
+}
+
+/// The game's program itself, with `profile`'s BepInEx: how the editing copy starts.
+#[cfg(not(windows))]
+pub fn direct_command(store: Store, game_dir: &Path, profile: &Profile) -> Result<Command, String> {
+    game_command(store, game_dir, Some(profile))
+}
+
 /// Starts the game, with `mods`' BepInEx or without mods. Windows: through Steam for
 /// Steam copies (so the overlay and achievements work), otherwise by running its .exe.
+/// With `direct`, always by running its .exe: while the editor's copy of the game runs,
+/// Steam thinks the game is running and wouldn't start another.
 #[cfg(windows)]
-pub fn start(store: Store, game_dir: &Path, mods: Option<&Profile>) -> Result<(), String> {
+pub fn start(
+    store: Store,
+    game_dir: &Path,
+    mods: Option<&Profile>,
+    direct: bool,
+) -> Result<(), String> {
+    if direct && store == Store::Steam {
+        steam_app_id(game_dir)?;
+    }
     let mut command = if store == Store::Steam
+        && !direct
         && let Some(steam) = game::steam_exe()
     {
         let mut command = Command::new(steam);
@@ -117,10 +160,19 @@ pub fn start(store: Store, game_dir: &Path, mods: Option<&Profile>) -> Result<()
 }
 
 /// Starts the game, with `mods`' BepInEx or without mods. Linux: without mods, Steam
-/// copies start through Steam; everything else starts the game's program directly.
+/// copies start through Steam (unless `direct`: see the Windows version); everything else
+/// starts the game's program directly.
 #[cfg(not(windows))]
-pub fn start(store: Store, game_dir: &Path, mods: Option<&Profile>) -> Result<(), String> {
-    let mut command = if mods.is_none() && store == Store::Steam {
+pub fn start(
+    store: Store,
+    game_dir: &Path,
+    mods: Option<&Profile>,
+    direct: bool,
+) -> Result<(), String> {
+    if direct && store == Store::Steam {
+        steam_app_id(game_dir)?;
+    }
+    let mut command = if mods.is_none() && store == Store::Steam && !direct {
         let mut command = Command::new("xdg-open");
         command.arg(format!("steam://rungameid/{}", game::STEAM_APP_ID));
         leave_appimage(&mut command);

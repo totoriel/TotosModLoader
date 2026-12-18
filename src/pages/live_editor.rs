@@ -3,24 +3,44 @@
 //! like a game engine's editor. In a mod's workspace the changes are recorded into
 //! the mod (src-tauri/src/live_edits.rs); from the Create page it explores any
 //! profile's game without keeping anything. The game side is the plugin in bridge/.
+//!
+//! Like Godot, it shows one of two copies of the game, switched at the top of the tree:
+//! - Local: the editor's own copy (src-tauri/src/editing.rs), started when the editor
+//!   opens, out of sight. It shows any room (Rooms), without Hornet: scrolling zooms and
+//!   dragging empty space looks around. The mod's kept changes are made in it, and what's
+//!   changed here is kept in the mod (and made in the running game too).
+//! - Remote: the game being played (▶ Test in game), while it runs. What's changed there
+//!   lasts until it closes, unless "Keep in the mod" is on.
+//!
+//! The tree and inspector show objects the way a Godot project has them: one node per
+//! object with a Godot type, its other parts as child nodes, the game's code as its
+//! script (bridge/GodotNodes.cs); changes still go to the Unity components underneath.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use leptos::{ev::PointerEvent, html, prelude::*, task::spawn_local};
+use leptos::{
+    ev::{KeyboardEvent, MouseEvent, PointerEvent, WheelEvent},
+    html,
+    prelude::*,
+    task::spawn_local,
+};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 
 use crate::{
     components::plural,
     ipc::{
-        self, Edit, EditsView, FrameHeader, Inspected, LIVE_NOT_RUNNING, LiveComponent, LiveFound,
-        LiveHello, LiveMember, LiveMoved, LiveNode, LiveScene, Target,
+        self, ComponentRef, CopyState, Edit, EditsView, FrameHeader, GameCopy, GodotPart,
+        Inspected, LIVE_NOT_RUNNING, LOCAL_NOT_OPEN, LiveComponent, LiveFound, LiveHello,
+        LiveMember, LiveMoved, LiveNode, LiveScene, Room, SaveSlot, Target,
     },
     pages::workspace::{Edge, recall, splitter},
     state::AppState,
@@ -45,6 +65,28 @@ const SPEEDS: [(f64, &str); 6] = [
     (2.0, "2×"),
 ];
 
+/// The editor's copy of the game (Local) while it isn't connected.
+#[derive(Clone, PartialEq)]
+enum Opening {
+    /// Not asked for yet.
+    Idle,
+    /// Asked for at this time (ms): waiting for it to open and connect.
+    Starting(f64),
+    /// It couldn't start, or closed ("Try again" starts it again).
+    Failed(String),
+}
+
+const VIEW_CLOSED: &str = "The editor's copy of the game closed.";
+
+/// How long the editor's copy gets to open (it loads the game, and BepInEx the first time).
+const OPENING_TIME: f64 = 150_000.0;
+
+thread_local! {
+    /// Live editors on screen: the editor's copy of the game closes a moment after the
+    /// last one goes (not between two mods).
+    static OPEN_EDITORS: Cell<u32> = const { Cell::new(0) };
+}
+
 #[derive(Clone, PartialEq)]
 struct Frame {
     url: String,
@@ -63,14 +105,34 @@ enum Row {
     Scene {
         name: String,
         active: bool,
+        /// The Interface group (every canvas, whatever its scene), not a scene.
+        interface: bool,
         count: usize,
-        closed: bool,
+        open: bool,
     },
     Node {
         node: LiveNode,
         depth: usize,
         open: bool,
+        /// Under the Interface group (the same object is also in its scene).
+        interface: bool,
     },
+    /// One of an object's components, shown as a child node (Godot style).
+    Part {
+        id: i64,
+        part: GodotPart,
+        depth: usize,
+        interface: bool,
+    },
+}
+
+/// The list of everything under the pointer, from a right-click on the game picture.
+#[derive(Clone, PartialEq)]
+struct Under {
+    /// Where it was asked for, in window pixels: the list opens there.
+    at: (f64, f64),
+    /// None while the game answers.
+    items: Option<Vec<LiveFound>>,
 }
 
 /// A pointer press on the game picture: a click, or a drag that moves the selection.
@@ -82,11 +144,27 @@ struct Drag {
     scale: f64,
     moved: bool,
     moving: bool,
+    /// Moving the editing copy's camera, not an object.
+    panning: bool,
+    /// The middle button (it only pans).
+    middle: bool,
     pending: (f64, f64),
     in_flight: bool,
     ended: bool,
     before: Option<Value>,
     result: Option<LiveMoved>,
+}
+
+/// Camera moves for the editing copy, gathered while one is on its way.
+#[derive(Clone, Copy)]
+struct CameraMove {
+    /// The picture dragged by these fractions of its size.
+    dx: f64,
+    dy: f64,
+    /// Above 1 closer, below 1 farther, around (fx, fy).
+    zoom: f64,
+    fx: f64,
+    fy: f64,
 }
 
 /// Which component a change goes to.
@@ -103,7 +181,7 @@ struct Picker {
     member: LiveMember,
 }
 
-async fn sleep(ms: i32) {
+pub(crate) async fn sleep(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
     });
@@ -218,6 +296,21 @@ fn short_name(path: &str) -> String {
     }
 }
 
+/// The name of what a path's last object is in: "Menu/Start/Text" → "Start".
+fn parent_name(path: &str) -> Option<String> {
+    let mut escaped = false;
+    let mut cut = None;
+    for (i, c) in path.char_indices() {
+        match (escaped, c) {
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, '/') => cut = Some(i),
+            _ => {}
+        }
+    }
+    cut.map(|i| short_name(&path[..i]))
+}
+
 /// What a change does, in words: (object, what).
 pub fn describe(edit: &Edit) -> (String, String) {
     let short_type = |full: &str| full.rsplit('.').next().unwrap_or(full).to_owned();
@@ -311,6 +404,832 @@ pub async fn revert(edit: &Edit) -> Result<(), String> {
     Ok(())
 }
 
+// --- Godot's view of the game's objects ---
+
+/// Which part of a Unity value a Godot property shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Take {
+    All,
+    /// x and y of a 3D vector (Godot 2D's Position, Scale).
+    Xy,
+    /// z of a 3D vector (Rotation, and how far back a thing sits).
+    Z,
+    /// The opposite of a yes/no (Godot's "Disabled" for Unity's "interactable").
+    Not,
+}
+
+impl Take {
+    /// The member as the property shows it.
+    fn project(self, member: &LiveMember) -> LiveMember {
+        let mut shown = member.clone();
+        let parts = numbers(&member.value);
+        match self {
+            Take::All => {}
+            Take::Xy => {
+                shown.kind = "vector2".to_owned();
+                shown.value = json!([
+                    parts.first().copied().unwrap_or(0.0),
+                    parts.get(1).copied().unwrap_or(0.0)
+                ]);
+            }
+            Take::Z => {
+                shown.kind = "float".to_owned();
+                shown.value = json!(parts.get(2).copied().unwrap_or(0.0));
+            }
+            Take::Not => shown.value = json!(!member.value.as_bool().unwrap_or(false)),
+        }
+        shown
+    }
+
+    /// The whole value, with the property's new part in it.
+    fn merge(self, whole: &Value, part: Value) -> Value {
+        let mut all = numbers(whole);
+        all.resize(3, 0.0);
+        match self {
+            Take::All => part,
+            Take::Xy => {
+                let xy = numbers(&part);
+                all[0] = xy.first().copied().unwrap_or(all[0]);
+                all[1] = xy.get(1).copied().unwrap_or(all[1]);
+                json!(all)
+            }
+            Take::Z => {
+                all[2] = part.as_f64().unwrap_or(all[2]);
+                json!(all)
+            }
+            Take::Not => json!(!part.as_bool().unwrap_or(true)),
+        }
+    }
+}
+
+/// Godot properties for Unity members: (component, member, part, Godot class, group,
+/// label). A component ending in "*" means any in that namespace.
+const PROPS: &[(&str, &str, Take, &str, &str, &str)] = &[
+    (
+        "UnityEngine.Transform",
+        "localPosition",
+        Take::Xy,
+        "Node2D",
+        "Transform",
+        "Position",
+    ),
+    (
+        "UnityEngine.Transform",
+        "localEulerAngles",
+        Take::Z,
+        "Node2D",
+        "Transform",
+        "Rotation",
+    ),
+    (
+        "UnityEngine.Transform",
+        "localScale",
+        Take::Xy,
+        "Node2D",
+        "Transform",
+        "Scale",
+    ),
+    (
+        "UnityEngine.Transform",
+        "localPosition",
+        Take::Z,
+        "Node2D",
+        "Transform",
+        "Depth (z)",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "anchoredPosition",
+        Take::All,
+        "Control",
+        "Layout",
+        "Position",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "sizeDelta",
+        Take::All,
+        "Control",
+        "Layout",
+        "Size",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "anchorMin",
+        Take::All,
+        "Control",
+        "Layout",
+        "Anchor Min",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "anchorMax",
+        Take::All,
+        "Control",
+        "Layout",
+        "Anchor Max",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "pivot",
+        Take::All,
+        "Control",
+        "Layout",
+        "Pivot",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "localEulerAngles",
+        Take::Z,
+        "Control",
+        "Transform",
+        "Rotation",
+    ),
+    (
+        "UnityEngine.RectTransform",
+        "localScale",
+        Take::Xy,
+        "Control",
+        "Transform",
+        "Scale",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "sprite",
+        Take::All,
+        "Sprite2D",
+        "",
+        "Texture",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "flipX",
+        Take::All,
+        "Sprite2D",
+        "",
+        "Flip H",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "flipY",
+        Take::All,
+        "Sprite2D",
+        "",
+        "Flip V",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "color",
+        Take::All,
+        "CanvasItem",
+        "Visibility",
+        "Modulate",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "sortingOrder",
+        Take::All,
+        "CanvasItem",
+        "Ordering",
+        "Z Index",
+    ),
+    (
+        "UnityEngine.SpriteRenderer",
+        "sortingLayerName",
+        Take::All,
+        "CanvasItem",
+        "Ordering",
+        "Sorting Layer",
+    ),
+    (
+        "UnityEngine.MeshRenderer",
+        "sortingOrder",
+        Take::All,
+        "CanvasItem",
+        "Ordering",
+        "Z Index",
+    ),
+    (
+        "UnityEngine.MeshRenderer",
+        "sortingLayerName",
+        Take::All,
+        "CanvasItem",
+        "Ordering",
+        "Sorting Layer",
+    ),
+    (
+        "UnityEngine.UI.Text",
+        "text",
+        Take::All,
+        "Label",
+        "",
+        "Text",
+    ),
+    (
+        "UnityEngine.UI.Text",
+        "font",
+        Take::All,
+        "Label",
+        "",
+        "Font",
+    ),
+    (
+        "UnityEngine.UI.Text",
+        "fontSize",
+        Take::All,
+        "Label",
+        "",
+        "Font Size",
+    ),
+    (
+        "UnityEngine.UI.Text",
+        "alignment",
+        Take::All,
+        "Label",
+        "",
+        "Alignment",
+    ),
+    (
+        "UnityEngine.UI.Text",
+        "color",
+        Take::All,
+        "Label",
+        "Theme Overrides",
+        "Font Color",
+    ),
+    (
+        "TMPro.TextMeshProUGUI",
+        "text",
+        Take::All,
+        "Label",
+        "",
+        "Text",
+    ),
+    (
+        "TMPro.TextMeshProUGUI",
+        "font",
+        Take::All,
+        "Label",
+        "",
+        "Font",
+    ),
+    (
+        "TMPro.TextMeshProUGUI",
+        "fontSize",
+        Take::All,
+        "Label",
+        "",
+        "Font Size",
+    ),
+    (
+        "TMPro.TextMeshProUGUI",
+        "alignment",
+        Take::All,
+        "Label",
+        "",
+        "Alignment",
+    ),
+    (
+        "TMPro.TextMeshProUGUI",
+        "color",
+        Take::All,
+        "Label",
+        "Theme Overrides",
+        "Font Color",
+    ),
+    ("TMPro.TextMeshPro", "text", Take::All, "Label", "", "Text"),
+    (
+        "TMPro.TextMeshPro",
+        "fontSize",
+        Take::All,
+        "Label",
+        "",
+        "Font Size",
+    ),
+    (
+        "TMPro.TextMeshPro",
+        "color",
+        Take::All,
+        "Label",
+        "Theme Overrides",
+        "Font Color",
+    ),
+    (
+        "UnityEngine.UI.Image",
+        "sprite",
+        Take::All,
+        "TextureRect",
+        "",
+        "Texture",
+    ),
+    (
+        "UnityEngine.UI.Image",
+        "preserveAspect",
+        Take::All,
+        "TextureRect",
+        "",
+        "Keep Aspect",
+    ),
+    (
+        "UnityEngine.UI.Image",
+        "type",
+        Take::All,
+        "TextureRect",
+        "",
+        "Stretch Mode",
+    ),
+    (
+        "UnityEngine.UI.Image",
+        "color",
+        Take::All,
+        "CanvasItem",
+        "Visibility",
+        "Modulate",
+    ),
+    (
+        "UnityEngine.UI.RawImage",
+        "texture",
+        Take::All,
+        "TextureRect",
+        "",
+        "Texture",
+    ),
+    (
+        "UnityEngine.UI.RawImage",
+        "color",
+        Take::All,
+        "CanvasItem",
+        "Visibility",
+        "Modulate",
+    ),
+    (
+        "UnityEngine.CanvasGroup",
+        "alpha",
+        Take::All,
+        "CanvasItem",
+        "Visibility",
+        "Opacity",
+    ),
+    (
+        "UnityEngine.UI.*",
+        "interactable",
+        Take::Not,
+        "BaseButton",
+        "",
+        "Disabled",
+    ),
+    (
+        "UnityEngine.UI.Toggle",
+        "isOn",
+        Take::All,
+        "BaseButton",
+        "",
+        "Button Pressed",
+    ),
+    (
+        "UnityEngine.Canvas",
+        "sortingOrder",
+        Take::All,
+        "CanvasLayer",
+        "",
+        "Layer",
+    ),
+    (
+        "UnityEngine.Canvas",
+        "renderMode",
+        Take::All,
+        "CanvasLayer",
+        "",
+        "Mode",
+    ),
+    (
+        "UnityEngine.Camera",
+        "orthographicSize",
+        Take::All,
+        "Camera2D",
+        "",
+        "Size",
+    ),
+    (
+        "UnityEngine.Camera",
+        "fieldOfView",
+        Take::All,
+        "Camera2D",
+        "",
+        "Field of View",
+    ),
+    (
+        "UnityEngine.Camera",
+        "backgroundColor",
+        Take::All,
+        "Camera2D",
+        "",
+        "Background",
+    ),
+    (
+        "UnityEngine.AudioSource",
+        "clip",
+        Take::All,
+        "AudioStreamPlayer2D",
+        "",
+        "Stream",
+    ),
+    (
+        "UnityEngine.AudioSource",
+        "volume",
+        Take::All,
+        "AudioStreamPlayer2D",
+        "",
+        "Volume",
+    ),
+    (
+        "UnityEngine.AudioSource",
+        "pitch",
+        Take::All,
+        "AudioStreamPlayer2D",
+        "",
+        "Pitch Scale",
+    ),
+    (
+        "UnityEngine.AudioSource",
+        "playOnAwake",
+        Take::All,
+        "AudioStreamPlayer2D",
+        "",
+        "Autoplay",
+    ),
+    (
+        "UnityEngine.AudioSource",
+        "loop",
+        Take::All,
+        "AudioStreamPlayer2D",
+        "",
+        "Loop",
+    ),
+    (
+        "UnityEngine.Rigidbody2D",
+        "bodyType",
+        Take::All,
+        "RigidBody2D",
+        "",
+        "Body Type",
+    ),
+    (
+        "UnityEngine.Rigidbody2D",
+        "mass",
+        Take::All,
+        "RigidBody2D",
+        "",
+        "Mass",
+    ),
+    (
+        "UnityEngine.Rigidbody2D",
+        "gravityScale",
+        Take::All,
+        "RigidBody2D",
+        "",
+        "Gravity Scale",
+    ),
+    (
+        "UnityEngine.Rigidbody2D",
+        "linearVelocity",
+        Take::All,
+        "RigidBody2D",
+        "Linear",
+        "Velocity",
+    ),
+    (
+        "UnityEngine.Rigidbody2D",
+        "freezeRotation",
+        Take::All,
+        "RigidBody2D",
+        "",
+        "Lock Rotation",
+    ),
+    (
+        "UnityEngine.BoxCollider2D",
+        "size",
+        Take::All,
+        "CollisionShape2D",
+        "Shape",
+        "Size",
+    ),
+    (
+        "UnityEngine.BoxCollider2D",
+        "offset",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Position",
+    ),
+    (
+        "UnityEngine.BoxCollider2D",
+        "isTrigger",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Trigger Only",
+    ),
+    (
+        "UnityEngine.CircleCollider2D",
+        "radius",
+        Take::All,
+        "CollisionShape2D",
+        "Shape",
+        "Radius",
+    ),
+    (
+        "UnityEngine.CircleCollider2D",
+        "offset",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Position",
+    ),
+    (
+        "UnityEngine.CircleCollider2D",
+        "isTrigger",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Trigger Only",
+    ),
+    (
+        "UnityEngine.CapsuleCollider2D",
+        "size",
+        Take::All,
+        "CollisionShape2D",
+        "Shape",
+        "Size",
+    ),
+    (
+        "UnityEngine.CapsuleCollider2D",
+        "offset",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Position",
+    ),
+    (
+        "UnityEngine.CapsuleCollider2D",
+        "isTrigger",
+        Take::All,
+        "CollisionShape2D",
+        "",
+        "Trigger Only",
+    ),
+    (
+        "UnityEngine.PolygonCollider2D",
+        "offset",
+        Take::All,
+        "CollisionPolygon2D",
+        "",
+        "Position",
+    ),
+    (
+        "UnityEngine.PolygonCollider2D",
+        "isTrigger",
+        Take::All,
+        "CollisionPolygon2D",
+        "",
+        "Trigger Only",
+    ),
+    (
+        "UnityEngine.Animator",
+        "speed",
+        Take::All,
+        "AnimationPlayer",
+        "",
+        "Speed Scale",
+    ),
+];
+
+/// Godot's order: the node's own class first, the ones it builds on after.
+const CLASS_ORDER: &[&str] = &[
+    "CanvasLayer",
+    "BaseButton",
+    "Label",
+    "TextureRect",
+    "Sprite2D",
+    "Camera2D",
+    "AudioStreamPlayer2D",
+    "RigidBody2D",
+    "CollisionShape2D",
+    "CollisionPolygon2D",
+    "AnimationPlayer",
+    "Control",
+    "Node2D",
+    "CanvasItem",
+];
+
+/// One row of the Godot inspector.
+#[derive(Clone)]
+struct GodotRow {
+    label: &'static str,
+    slot: Slot,
+    member: LiveMember,
+    take: Take,
+}
+
+/// A class's section of the Godot inspector, in groups ("" for no group).
+struct GodotSection {
+    class: &'static str,
+    groups: Vec<(&'static str, Vec<GodotRow>)>,
+}
+
+/// The Godot inspector's sections for an object (or, with `part`, one of its components
+/// shown as its own node).
+fn godot_sections(info: &Inspected, part: Option<&ComponentRef>) -> Vec<GodotSection> {
+    let shows = |c: &LiveComponent| match part {
+        Some(p) => p.full == c.full && p.index == c.index,
+        // An older plugin says nothing: everything is the node's.
+        None if info.godot.own.is_empty() => true,
+        None => info
+            .godot
+            .own
+            .iter()
+            .any(|o| o.full == c.full && o.index == c.index),
+    };
+    let mut sections: Vec<GodotSection> = Vec::new();
+    for c in info.components.iter().filter(|c| shows(c)) {
+        let slot = Slot {
+            full: c.full.clone(),
+            index: c.index,
+            public: c.public,
+        };
+        for &(component, member, take, class, group, label) in PROPS {
+            let matches = match component.strip_suffix('*') {
+                Some(prefix) => c.full.starts_with(prefix),
+                None => c.full == component,
+            };
+            let Some(m) = matches
+                .then(|| c.members.iter().find(|m| m.name == member))
+                .flatten()
+            else {
+                continue;
+            };
+            let row = GodotRow {
+                label,
+                slot: slot.clone(),
+                member: m.clone(),
+                take,
+            };
+            let at = match sections.iter().position(|s| s.class == class) {
+                Some(i) => i,
+                None => {
+                    sections.push(GodotSection {
+                        class,
+                        groups: Vec::new(),
+                    });
+                    sections.len() - 1
+                }
+            };
+            let groups = &mut sections[at].groups;
+            match groups.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, rows)) => rows.push(row),
+                None => groups.push((group, vec![row])),
+            }
+        }
+    }
+    let rank = |class: &str| {
+        CLASS_ORDER
+            .iter()
+            .position(|c| *c == class)
+            .unwrap_or(CLASS_ORDER.len())
+    };
+    sections.sort_by_key(|s| rank(s.class));
+    for s in &mut sections {
+        // Ungrouped properties first, as in Godot.
+        s.groups.sort_by_key(|(g, _)| !g.is_empty());
+    }
+    sections
+}
+
+/// Godot's editor icons the app has (public/icons/godot: Godot 4.4's, MIT).
+const ICONS: &[&str] = &[
+    "AnimatedSprite2D",
+    "AnimationPlayer",
+    "Area2D",
+    "AudioStreamPlayer2D",
+    "BaseButton",
+    "Button",
+    "Camera2D",
+    "CanvasItem",
+    "CanvasLayer",
+    "CharacterBody2D",
+    "CheckBox",
+    "CollisionPolygon2D",
+    "CollisionShape2D",
+    "ColorRect",
+    "Control",
+    "GPUParticles2D",
+    "GridContainer",
+    "HBoxContainer",
+    "HScrollBar",
+    "HSlider",
+    "Label",
+    "Line2D",
+    "LineEdit",
+    "MeshInstance2D",
+    "Node",
+    "Node2D",
+    "OptionButton",
+    "PinJoint2D",
+    "PointLight2D",
+    "RigidBody2D",
+    "ScrollContainer",
+    "Sprite2D",
+    "StaticBody2D",
+    "TextureRect",
+    "TileMapLayer",
+    "VBoxContainer",
+    "VSlider",
+];
+
+/// Godot's icon for a node type (Node's for a type it has none for).
+fn godot_icon(type_name: &str) -> &'static str {
+    match type_name {
+        "ScrollBar" => "HScrollBar",
+        _ => ICONS
+            .iter()
+            .find(|i| **i == type_name)
+            .copied()
+            .unwrap_or("Node"),
+    }
+}
+
+/// One of Godot's editor icons (by its file name in public/icons/godot).
+fn icon(name: &str) -> impl IntoView + use<> {
+    view! {
+        <img
+            class="gd-icon"
+            src=format!("/public/icons/godot/{name}.svg")
+            alt=""
+            draggable="false"
+        />
+    }
+}
+
+/// Godot's fold arrow for the tree.
+fn arrow(open: bool) -> impl IntoView + use<> {
+    view! {
+        <img
+            class="gd-arrow"
+            src=if open {
+                "/public/icons/godot/GuiTreeArrowDown.svg"
+            } else {
+                "/public/icons/godot/GuiTreeArrowRight.svg"
+            }
+            alt=""
+            draggable="false"
+        />
+    }
+}
+
+/// Godot's eye: shown or hidden.
+fn eye(shown: bool) -> impl IntoView + use<> {
+    icon(if shown {
+        "GuiVisibilityVisible"
+    } else {
+        "GuiVisibilityHidden"
+    })
+}
+
+/// "BONETOWN" or "BONE_FOREST" → "Bonetown", "Bone Forest".
+fn zone_label(zone: &str) -> String {
+    zone.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars.next().map_or(String::new(), |first| {
+                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A list kept in the app's local storage (room tabs).
+fn recall_list(key: &str) -> Vec<String> {
+    window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|s| s.get_item(key).ok().flatten())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_list(key: &str, list: &[String]) {
+    if let (Some(storage), Ok(text)) = (
+        window().local_storage().ok().flatten(),
+        serde_json::to_string(list),
+    ) {
+        let _ = storage.set_item(key, &text);
+    }
+}
+
+/// The live editor on its own: tree, game and inspector side by side.
 #[component]
 pub fn LiveEditor(
     /// The profile whose running game to connect to.
@@ -327,15 +1246,99 @@ pub fn LiveEditor(
     /// What starting the game is called here ("Test in game"…).
     start_label: &'static str,
 ) -> impl IntoView {
+    let parts = live_parts(LiveSetup {
+        profile,
+        project,
+        edits,
+        active: visible,
+        picture: visible,
+        start,
+        start_label,
+    });
+    let tree_width = RwSignal::new(recall("live.tree", 260.0, 160.0, 640.0));
+    let inspector_width = RwSignal::new(recall("live.inspector", 340.0, 240.0, 760.0));
+    let resizing = RwSignal::new(false);
+    view! {
+        <div
+            class="live"
+            class:resizing=move || resizing.get()
+            style:grid-template-columns=move || {
+                format!("{}px 8px minmax(0, 1fr) 8px {}px", tree_width.get(), inspector_width.get())
+            }
+        >
+            <div class="live-left">
+                {parts.tree}
+                <div class="dock-head"><span>"Rooms"</span></div>
+                {parts.rooms}
+            </div>
+            {splitter(tree_width, resizing, Edge::Columns, 160.0, || 640.0, 260.0, "live.tree")}
+            {parts.game}
+            {splitter(inspector_width, resizing, Edge::ColumnsRight, 240.0, || 760.0, 340.0, "live.inspector")}
+            {parts.inspector}
+            {parts.overlays}
+        </div>
+    }
+}
+
+/// What the live editor needs: see [`LiveEditor`]'s props.
+pub struct LiveSetup {
+    pub profile: Signal<String>,
+    pub project: Option<String>,
+    pub edits: RwSignal<EditsView>,
+    /// Whether to stay connected to the game (and keep the inspector fresh).
+    pub active: Signal<bool>,
+    /// Whether the game's picture is on screen (pictures are only fetched then).
+    pub picture: Signal<bool>,
+    pub start: Callback<()>,
+    pub start_label: &'static str,
+}
+
+/// The live editor in pieces, for a layout to place: the object tree, the game's rooms,
+/// the game (toolbar and picture), the inspector, and what floats over everything (keep
+/// those always in the page: the inspector opens them too).
+pub struct LiveParts {
+    pub tree: AnyView,
+    pub rooms: AnyView,
+    pub game: AnyView,
+    pub inspector: AnyView,
+    pub overlays: AnyView,
+}
+
+/// Starts the live editor (connecting while `active`) and makes its pieces.
+pub fn live_parts(setup: LiveSetup) -> LiveParts {
+    let LiveSetup {
+        profile,
+        project,
+        edits,
+        active,
+        picture,
+        start,
+        start_label,
+    } = setup;
     let state = AppState::get();
     let project = StoredValue::new(project);
-    let connected = RwSignal::new(None::<LiveHello>);
+    // The played copy (Remote), while it's connected.
+    let remote = RwSignal::new(None::<LiveHello>);
+    // The editor's copy (Local): connected, and where it is.
+    let local_on = RwSignal::new(false);
+    let local_at = RwSignal::new(CopyState::default());
+    // Which one the tree, picture and inspector show.
+    let shown = RwSignal::new(GameCopy::Local);
+    ipc::show_copy(GameCopy::Local);
+    let ready = Memo::new(move |_| match shown.get() {
+        GameCopy::Local => local_on.get(),
+        GameCopy::Remote => remote.with(Option::is_some),
+    });
     let status = RwSignal::new("Looking for the game…".to_owned());
     let scenes = RwSignal::new(Vec::<LiveScene>::new());
     let children = RwSignal::new(HashMap::<i64, Vec<LiveNode>>::new());
     let expanded = RwSignal::new(HashSet::<i64>::new());
-    let closed_scenes = RwSignal::new(HashSet::<String>::new());
+    // Scenes start folded (a level has thousands of objects); the interface starts open.
+    let open_scenes = RwSignal::new(HashSet::<String>::new());
+    let interface_open = RwSignal::new(true);
     let selected = RwSignal::new(None::<i64>);
+    // A component of the selected object shown as its own node (Godot style).
+    let selected_part = RwSignal::new(None::<ComponentRef>);
     let inspected = RwSignal::new(None::<Inspected>);
     let inspect_error = RwSignal::new(None::<String>);
     let show_all = RwSignal::new(false);
@@ -345,28 +1348,51 @@ pub fn LiveEditor(
     let tool = RwSignal::new(Tool::Select);
     let query = RwSignal::new(String::new());
     let found = RwSignal::new(None::<Vec<LiveFound>>);
-    let recording = RwSignal::new(project.with_value(Option::is_some));
+    // In Remote, whether changes are kept in the mod too (in Local they always are).
+    let keep_remote = RwSignal::new(false);
     let adding = RwSignal::new(false);
     let picker = RwSignal::new(None::<Picker>);
     let picker_query = RwSignal::new(String::new());
     let picker_items = RwSignal::new(None::<Result<Vec<String>, String>>);
-    let tree_width = RwSignal::new(recall("live.tree", 260.0, 160.0, 640.0));
-    let inspector_width = RwSignal::new(recall("live.inspector", 340.0, 240.0, 760.0));
-    let resizing = RwSignal::new(false);
     let drag = StoredValue::new(None::<Drag>);
     let last_click = StoredValue::new(None::<(f64, f64)>);
+    let under = RwSignal::new(None::<Under>);
+    let hovered = RwSignal::new(None::<i64>);
+    let opening = RwSignal::new(Opening::Idle);
+    // The game's rooms and saves (from the editor's copy), the rooms opened as tabs, and
+    // the room whose camera is framed once it's in.
+    let rooms = RwSignal::new(None::<Vec<Room>>);
+    let saves = RwSignal::new(Vec::<SaveSlot>::new());
+    let save_slot = RwSignal::new(None::<i64>);
+    let room_query = RwSignal::new(String::new());
+    let open_zones = RwSignal::new(HashSet::<String>::new());
+    let tabs_key = format!(
+        "rooms.{}",
+        project
+            .with_value(|p| p.clone())
+            .unwrap_or_else(|| "explorer".to_owned())
+    );
+    let room_tabs = RwSignal::new(recall_list(&tabs_key));
+    let tabs_key = StoredValue::new(tabs_key);
+    let frame_when_in = StoredValue::new(None::<(String, Option<f64>)>);
+    // Scenes whose tree was opened by itself once (the room being edited).
+    let auto_opened = StoredValue::new(HashSet::<String>::new());
+    let camera_pending = StoredValue::new(None::<CameraMove>);
+    let camera_busy = StoredValue::new(false);
 
     let view_box = NodeRef::<html::Section>::new();
     let stage = NodeRef::<html::Div>::new();
     let tree_box = NodeRef::<html::Div>::new();
-    let inspector_box = NodeRef::<html::Aside>::new();
+    let inspector_box = NodeRef::<html::Div>::new();
+    let under_menu = NodeRef::<html::Div>::new();
 
-    // --- Recording changes into the mod ---
+    // --- Keeping changes in the mod ---
+    // Local changes always are; Remote ones only with "Keep in the mod".
     let record = move |edit: Edit| {
         let Some(id) = project.get_value() else {
             return;
         };
-        if !recording.get_untracked() {
+        if shown.get_untracked() == GameCopy::Remote && !keep_remote.get_untracked() {
             return;
         }
         spawn_local(async move {
@@ -401,7 +1427,23 @@ pub fn LiveEditor(
     };
     let load_scenes = move || {
         spawn_local(async move {
+            let copy = shown.get_untracked();
             if let Ok(list) = ipc::live::<Vec<LiveScene>>("scenes", json!({})).await {
+                if shown.get_untracked() != copy {
+                    return;
+                }
+                // The room being edited starts open, like a Godot scene's root.
+                if let Some(active) = list.iter().find(|s| s.active && !s.interface) {
+                    let name = active.name.clone();
+                    if auto_opened.with_value(|a| !a.contains(&name)) {
+                        auto_opened.update_value(|a| {
+                            a.insert(name.clone());
+                        });
+                        open_scenes.update(|o| {
+                            o.insert(name);
+                        });
+                    }
+                }
                 scenes.set(list);
                 for id in expanded.get_untracked() {
                     load_children(id);
@@ -409,29 +1451,178 @@ pub fn LiveEditor(
             }
         })
     };
-    let lost = move |message: String| {
-        connected.set(None);
+    // What the tree, picture and inspector showed of a copy: gone with it.
+    let clear_view = move || {
         frame.set(None);
         scenes.set(Vec::new());
         children.set(HashMap::new());
         expanded.set(HashSet::new());
         selected.set(None);
+        selected_part.set(None);
         inspected.set(None);
         found.set(None);
-        status.set(message);
+        under.set(None);
+        hovered.set(None);
+        auto_opened.set_value(HashSet::new());
     };
-    // News from the game: scenes loaded, or the game closed.
+    // The Local/Remote switch.
+    let show = move |copy: GameCopy| {
+        if shown.get_untracked() == copy {
+            return;
+        }
+        ipc::show_copy(copy);
+        shown.set(copy);
+        clear_view();
+        if ready.get_untracked() {
+            load_scenes();
+        }
+    };
+    let local_lost = move |problem: String| {
+        local_on.set(false);
+        rooms.set(None);
+        if shown.get_untracked() == GameCopy::Local {
+            clear_view();
+        }
+        opening.set(Opening::Failed(problem));
+    };
+    // The game closed: back to Local, as Godot does when the game stops.
+    let remote_lost = move || {
+        remote.set(None);
+        status.set(LIVE_NOT_RUNNING.to_owned());
+        if shown.get_untracked() == GameCopy::Remote {
+            show(GameCopy::Local);
+        }
+    };
+    // News from the game: scenes loaded, or a copy of it closed.
     Effect::new(move |_| {
         let (count, event) = state.live_event.get();
-        if count == 0 || connected.get_untracked().is_none() {
+        if count == 0 {
             return;
         }
         match event.as_str() {
-            "scenes" => load_scenes(),
-            "closed" => lost(LIVE_NOT_RUNNING.to_owned()),
+            "scenes" if ready.get_untracked() => load_scenes(),
+            "closed" if remote.with_untracked(Option::is_some) => remote_lost(),
+            "view-closed" if local_on.get_untracked() => local_lost(VIEW_CLOSED.to_owned()),
             _ => {}
         }
     });
+
+    // The mod's kept changes, made by the editor's copy itself (it doesn't run the mod).
+    let push_edits = move || {
+        if !local_on.get_untracked() {
+            return;
+        }
+        let list = edits.with_untracked(|v| v.edits.clone());
+        spawn_local(async move {
+            let result =
+                ipc::live_on::<Value>(GameCopy::Local, "local-edits", json!({ "edits": list }))
+                    .await;
+            if let Err(e) = result
+                && e != LOCAL_NOT_OPEN
+            {
+                state.notify(
+                    format!("The editor's copy couldn't show your changes: {e}"),
+                    true,
+                );
+            }
+        });
+    };
+    Effect::new(move |_| {
+        edits.track();
+        push_edits();
+    });
+
+    // --- Rooms (in the editor's copy) ---
+    let load_rooms = move || {
+        spawn_local(async move {
+            if let Ok(list) = ipc::live_on::<Vec<Room>>(GameCopy::Local, "rooms", json!({})).await {
+                rooms.set(Some(list));
+            }
+            if let Ok(list) =
+                ipc::live_on::<Vec<SaveSlot>>(GameCopy::Local, "saves", json!({})).await
+            {
+                saves.set(list);
+            }
+        })
+    };
+    let remember_tabs = move || {
+        let list = room_tabs.get_untracked();
+        tabs_key.with_value(|key| save_list(key, &list));
+    };
+    let frame_room = move || {
+        spawn_local(async move {
+            if let Err(e) = ipc::live_on::<Value>(GameCopy::Local, "view-frame", json!({})).await {
+                state.notify(e, true);
+            }
+        })
+    };
+    let open_room = move |name: String| {
+        if !room_tabs.with_untracked(|t| t.contains(&name)) {
+            room_tabs.update(|t| t.push(name.clone()));
+            remember_tabs();
+        }
+        show(GameCopy::Local);
+        // The save chosen, or the last one played.
+        let slot = save_slot
+            .get_untracked()
+            .or_else(|| saves.with_untracked(|s| s.first().map(|s| s.slot)));
+        let Some(slot) = slot else {
+            state.notify(
+                "No save to open rooms with: play the game once (any save), then try again.",
+                true,
+            );
+            return;
+        };
+        frame_when_in.set_value(Some((name.clone(), None)));
+        spawn_local(async move {
+            let args = json!({ "slot": slot, "scene": name, "gate": "" });
+            if let Err(e) = ipc::live_on::<Value>(GameCopy::Local, "view-go", args).await {
+                frame_when_in.set_value(None);
+                state.notify(e, true);
+            }
+        });
+    };
+    let close_tab = move |name: String| {
+        room_tabs.update(|t| t.retain(|n| *n != name));
+        remember_tabs();
+    };
+    let title_screen = move || {
+        show(GameCopy::Local);
+        frame_when_in.set_value(None);
+        spawn_local(async move {
+            if let Err(e) = ipc::live_on::<Value>(GameCopy::Local, "view-title", json!({})).await {
+                state.notify(e, true);
+            }
+        })
+    };
+    let to_player = move || {
+        show(GameCopy::Local);
+        frame_when_in.set_value(None);
+        spawn_local(async move {
+            if let Err(e) = ipc::local_to_player().await {
+                state.notify(e, true);
+            }
+        })
+    };
+    // Once a room opened from Rooms is in (and the game has settled), the whole room is shown.
+    let arrived = move |at: &CopyState| {
+        let Some((room, since)) = frame_when_in.get_value() else {
+            return;
+        };
+        let here = at.scene.as_deref() == Some(room.as_str())
+            && at.gameplay
+            && at.state.as_deref() == Some("PLAYING");
+        let now = js_sys::Date::now();
+        match since {
+            _ if !here => {}
+            None => frame_when_in.set_value(Some((room, Some(now)))),
+            Some(t) if now - t > 1200.0 => {
+                frame_when_in.set_value(None);
+                frame_room();
+            }
+            Some(_) => {}
+        }
+    };
 
     let scroll_to_selection = move || {
         request_animation_frame(move || {
@@ -469,10 +1660,34 @@ pub fn LiveEditor(
                 Ok(info) => {
                     inspect_error.set(None);
                     if reveal {
-                        closed_scenes.update(|s| {
-                            s.remove(&info.scene);
+                        // Interface is shown under its canvas in the Interface group
+                        // (without unfolding its whole scene); the rest in its scene.
+                        let canvas = info.canvas.filter(|canvas| {
+                            scenes.with_untracked(|list| {
+                                list.iter()
+                                    .filter(|s| s.interface)
+                                    .any(|s| s.roots.iter().any(|r| r.id == *canvas))
+                            })
                         });
-                        for ancestor in &info.ancestors {
+                        let path = match canvas {
+                            Some(canvas) => {
+                                interface_open.set(true);
+                                // From the canvas down (nothing to open if it's the canvas).
+                                let from = info
+                                    .ancestors
+                                    .iter()
+                                    .position(|a| *a == canvas)
+                                    .unwrap_or(info.ancestors.len());
+                                &info.ancestors[from..]
+                            }
+                            None => {
+                                open_scenes.update(|s| {
+                                    s.insert(info.scene.clone());
+                                });
+                                &info.ancestors[..]
+                            }
+                        };
+                        for ancestor in path {
                             if !children.with_untracked(|c| c.contains_key(ancestor))
                                 && let Ok(list) = ipc::live::<Vec<LiveNode>>(
                                     "children",
@@ -503,6 +1718,7 @@ pub fn LiveEditor(
     };
     let select = move |id: Option<i64>, reveal: bool| {
         selected.set(id);
+        selected_part.set(None);
         inspected.set(None);
         inspect_error.set(None);
         if let Some(id) = id {
@@ -530,55 +1746,181 @@ pub fn LiveEditor(
         panel.contains(Some(&focused)) && matches!(tag.as_str(), "INPUT" | "SELECT" | "TEXTAREA")
     };
 
-    // --- Talking to the game: connect, then pictures as fast as they come ---
+    // --- Talking to the game: both copies, then pictures as fast as they come ---
     let alive = Arc::new(AtomicBool::new(true));
+    OPEN_EDITORS.with(|n| n.set(n.get() + 1));
     {
         let alive = alive.clone();
         on_cleanup(move || {
             alive.store(false, Ordering::Relaxed);
-            spawn_local(ipc::live_disconnect());
+            spawn_local(async {
+                ipc::live_disconnect().await;
+                // The editor's copy goes with the last editor (not between two mods).
+                OPEN_EDITORS.with(|n| n.set(n.get().saturating_sub(1)));
+                sleep(4000).await;
+                if OPEN_EDITORS.with(Cell::get) == 0 {
+                    ipc::stop_local_copy().await;
+                }
+            });
         });
     }
+    // Set when a picture from Local fails: its state is looked at right away.
+    let poke = Rc::new(Cell::new(false));
     spawn_local({
         let alive = alive.clone();
+        let poke = poke.clone();
         async move {
-            let mut shown: Vec<String> = Vec::new();
             let mut last_refresh = 0.0;
+            let mut last_status = 0.0;
+            let mut last_remote = 0.0;
             while alive.load(Ordering::Relaxed) {
-                if !visible.get_untracked() {
+                if !active.get_untracked() {
                     sleep(300).await;
                     continue;
                 }
-                if connected.get_untracked().is_none() {
+                // The editor's copy (Local): started once, connected once it's up. If it
+                // closes, it isn't started again on its own (it could keep failing): "Try
+                // again" does.
+                if poke.replace(false) || js_sys::Date::now() - last_status > 1000.0 {
+                    last_status = js_sys::Date::now();
+                    let result = ipc::local_status().await;
+                    if !alive.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(s) = result {
+                        if s.local != local_on.get_untracked() {
+                            if s.local {
+                                local_on.set(true);
+                                opening.set(Opening::Idle);
+                                if shown.get_untracked() == GameCopy::Local {
+                                    clear_view();
+                                    load_scenes();
+                                }
+                                push_edits();
+                                load_rooms();
+                            } else {
+                                local_lost(VIEW_CLOSED.to_owned());
+                            }
+                        }
+                        if let Some(at) = s.state {
+                            arrived(&at);
+                            // Another room: its objects (the game says so too, as it loads).
+                            let moved = local_at.with_untracked(|a| a.scene != at.scene);
+                            if local_at.get_untracked() != at {
+                                local_at.set(at);
+                            }
+                            if moved && shown.get_untracked() == GameCopy::Local {
+                                load_scenes();
+                            }
+                        }
+                        if !s.local {
+                            let now = js_sys::Date::now();
+                            match opening.get_untracked() {
+                                Opening::Idle if !s.running => {
+                                    opening.set(Opening::Starting(now));
+                                    match ipc::start_local_copy().await {
+                                        Ok(_) => {
+                                            opening.set(Opening::Starting(js_sys::Date::now()))
+                                        }
+                                        Err(e) => opening.set(Opening::Failed(e)),
+                                    }
+                                }
+                                // Running from before: it's connected to as soon as it can.
+                                Opening::Idle => opening.set(Opening::Starting(now)),
+                                Opening::Starting(since) if !s.running && now - since > 8000.0 => {
+                                    opening.set(Opening::Failed(
+                                        "The editor's copy of the game closed while opening (is Steam running?)."
+                                            .to_owned(),
+                                    ));
+                                }
+                                Opening::Starting(since) if now - since > OPENING_TIME => {
+                                    opening.set(Opening::Failed(
+                                        "The editor's copy of the game didn't open in time."
+                                            .to_owned(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !s.remote && remote.with_untracked(Option::is_some) {
+                            remote_lost();
+                        }
+                    }
+                }
+                // The played copy (Remote), while it runs.
+                if remote.with_untracked(Option::is_none)
+                    && js_sys::Date::now() - last_remote > 1500.0
+                {
+                    last_remote = js_sys::Date::now();
                     let result = ipc::live_connect(&profile.get_untracked()).await;
                     if !alive.load(Ordering::Relaxed) {
                         break;
                     }
                     match result {
                         Ok(hello) => {
-                            connected.set(Some(hello));
+                            remote.set(Some(hello));
                             status.set(String::new());
-                            load_scenes();
+                            // Already showing Remote (waiting for the game): its objects.
+                            if shown.get_untracked() == GameCopy::Remote {
+                                clear_view();
+                                load_scenes();
+                            }
                         }
-                        Err(e) => {
-                            status.set(e);
-                            sleep(1500).await;
-                            continue;
-                        }
+                        Err(e) => status.set(e),
                     }
+                }
+                // Keep the inspector's values fresh (things move in a game).
+                let now = js_sys::Date::now();
+                if now - last_refresh > 700.0 {
+                    last_refresh = now;
+                    if let Some(id) = selected.get_untracked()
+                        && ready.get_untracked()
+                        && !editing()
+                        && drag.with_value(Option::is_none)
+                        && picker.with_untracked(Option::is_none)
+                    {
+                        inspect(id, false);
+                    }
+                }
+                sleep(100).await;
+            }
+        }
+    });
+    // The picture, on its own so nothing above holds it up: the game streams it, and each
+    // one is asked for as soon as the last is shown (the newest the game drew meanwhile).
+    spawn_local({
+        let alive = alive.clone();
+        let poke = poke.clone();
+        async move {
+            let mut shown_urls: Vec<String> = Vec::new();
+            while alive.load(Ordering::Relaxed) {
+                // Only while it's on screen; the tree and inspector work without.
+                let showing =
+                    active.get_untracked() && picture.get_untracked() && ready.get_untracked();
+                if !showing {
+                    sleep(100).await;
+                    continue;
                 }
                 let width = view_box.get_untracked().map_or(960.0, |el| {
                     let r = el.get_bounding_client_rect();
-                    box_size.set((r.width(), r.height()));
+                    let size = (r.width(), r.height());
+                    if box_size.get_untracked() != size {
+                        box_size.set(size);
+                    }
                     r.width()
                 });
                 let wanted = (width * window().device_pixel_ratio())
                     .round()
                     .clamp(320.0, 1920.0) as u32;
-                let result = ipc::live_frame(wanted, selected.get_untracked()).await;
-                if !alive.load(Ordering::Relaxed) {
+                let copy = shown.get_untracked();
+                let result = ipc::live_frame(copy, wanted, selected.get_untracked()).await;
+                let stale = shown.get_untracked() != copy;
+                if !alive.load(Ordering::Relaxed) || stale {
                     if let Ok((_, url)) = result {
                         let _ = web_sys::Url::revoke_object_url(&url);
+                    }
+                    if stale {
+                        continue;
                     }
                     break;
                 }
@@ -588,37 +1930,28 @@ pub fn LiveEditor(
                             url: url.clone(),
                             header,
                         }));
-                        shown.push(url);
+                        shown_urls.push(url);
                         // The picture before the one on screen is no longer needed.
-                        while shown.len() > 2 {
-                            let _ = web_sys::Url::revoke_object_url(&shown.remove(0));
+                        while shown_urls.len() > 2 {
+                            let _ = web_sys::Url::revoke_object_url(&shown_urls.remove(0));
                         }
                     }
-                    Err(e) if e == LIVE_NOT_RUNNING => {
-                        lost(e);
-                        continue;
+                    // The copy closed: the loop above notices which (and says so).
+                    Err(e)
+                        if copy == GameCopy::Local
+                            && (e == LOCAL_NOT_OPEN || e == LIVE_NOT_RUNNING) =>
+                    {
+                        poke.set(true);
+                        sleep(200).await;
                     }
+                    Err(e) if e == LIVE_NOT_RUNNING => remote_lost(),
                     Err(e) => {
                         status.set(e);
                         sleep(800).await;
-                        continue;
                     }
                 }
-                // Keep the inspector's values fresh (things move in a game).
-                let now = js_sys::Date::now();
-                if now - last_refresh > 700.0 {
-                    last_refresh = now;
-                    if let Some(id) = selected.get_untracked()
-                        && !editing()
-                        && drag.with_value(Option::is_none)
-                        && picker.with_untracked(Option::is_none)
-                    {
-                        inspect(id, false);
-                    }
-                }
-                sleep(30).await;
             }
-            for url in shown {
+            for url in shown_urls {
                 let _ = web_sys::Url::revoke_object_url(&url);
             }
         }
@@ -878,7 +2211,7 @@ pub fn LiveEditor(
             })
         })
     });
-    let stage_point = move |ev: &PointerEvent| {
+    let stage_point = move |ev: &MouseEvent| {
         let r = stage.get_untracked()?.get_bounding_client_rect();
         Some((
             f64::from(ev.client_x()) - r.left(),
@@ -912,6 +2245,87 @@ pub fn LiveEditor(
                 Err(e) => state.notify(e, true),
             }
         });
+    };
+    // Right-click: a list of everything under the pointer, for things stacked on
+    // top of each other (hover one to see its outline, click to select it).
+    let close_under = move || {
+        under.set(None);
+        hovered.set(None);
+    };
+    let open_under = move |ev: MouseEvent| {
+        ev.prevent_default();
+        if !ready.get_untracked() {
+            return;
+        }
+        let Some((x, y, w, h)) = stage_point(&ev) else {
+            return;
+        };
+        let at = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+        let (x, y) = ((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0));
+        under.set(Some(Under { at, items: None }));
+        hovered.set(None);
+        request_animation_frame(move || {
+            if let Some(menu) = under_menu.get_untracked() {
+                let _ = menu.focus();
+            }
+        });
+        spawn_local(async move {
+            let result = ipc::live::<Vec<LiveFound>>("pick", json!({ "x": x, "y": y })).await;
+            if under.with_untracked(|u| u.as_ref().is_none_or(|u| u.at != at)) {
+                return;
+            }
+            match result {
+                Ok(list) => under.update(|u| {
+                    if let Some(u) = u {
+                        u.items = Some(list);
+                    }
+                }),
+                Err(e) => {
+                    close_under();
+                    state.notify(e, true);
+                }
+            }
+        });
+    };
+    // The list stays put while its items arrive (and keeps the keyboard focus).
+    let under_at = Memo::new(move |_| under.with(|u| u.as_ref().map(|u| u.at)));
+    let choose_under = move |id: i64| {
+        close_under();
+        found.set(None);
+        select(Some(id), true);
+    };
+    // Arrow keys go through the list.
+    let step_under = move |forward: bool| {
+        let Some(menu) = under_menu.get_untracked() else {
+            return;
+        };
+        let is_item = |el: &web_sys::Element| el.matches(".under-item").unwrap_or(false);
+        let next = |el: &web_sys::Element| {
+            if forward {
+                el.next_element_sibling()
+            } else {
+                el.previous_element_sibling()
+            }
+        };
+        let list = menu.query_selector(".under-list").ok().flatten();
+        let focused = document()
+            .active_element()
+            .filter(|el| is_item(el) && menu.contains(Some(el)));
+        let mut candidate = match (&focused, &list) {
+            (Some(el), _) => next(el),
+            (None, Some(list)) if forward => list.first_element_child(),
+            (None, Some(list)) => list.last_element_child(),
+            (None, None) => None,
+        };
+        while let Some(el) = candidate {
+            if is_item(&el) {
+                if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = el.focus();
+                }
+                return;
+            }
+            candidate = next(&el);
+        }
     };
     let finish_drag = move |d: Drag| {
         let (Some(result), Some(before), Some(info)) =
@@ -997,8 +2411,67 @@ pub fn LiveEditor(
             }
         });
     };
+    // The editing copy's camera: moves go one at a time, the ones made meanwhile together.
+    let camera_pump = move || {
+        if camera_busy.get_value() {
+            return;
+        }
+        camera_busy.set_value(true);
+        spawn_local(async move {
+            while let Some(m) = camera_pending.try_get_value().flatten() {
+                camera_pending.set_value(None);
+                let args =
+                    json!({ "dx": m.dx, "dy": m.dy, "zoom": m.zoom, "fx": m.fx, "fy": m.fy });
+                if let Err(e) = ipc::live::<Value>("view-camera", args).await {
+                    state.notify(e, true);
+                    let _ = camera_pending.try_update_value(|p| *p = None);
+                    break;
+                }
+            }
+            let _ = camera_busy.try_update_value(|b| *b = false);
+        });
+    };
+    let move_camera = move |dx: f64, dy: f64, zoom: f64, fx: f64, fy: f64| {
+        camera_pending.update_value(|pending| {
+            let m = pending.get_or_insert(CameraMove {
+                dx: 0.0,
+                dy: 0.0,
+                zoom: 1.0,
+                fx,
+                fy,
+            });
+            m.dx += dx;
+            m.dy += dy;
+            m.zoom *= zoom;
+            m.fx = fx;
+            m.fy = fy;
+        });
+        camera_pump();
+    };
+    // Scrolling zooms the editor's copy around the pointer.
+    let wheel = move |ev: WheelEvent| {
+        if shown.get_untracked() != GameCopy::Local || !local_on.get_untracked() {
+            return;
+        }
+        ev.prevent_default();
+        let Some((x, y, w, h)) = stage_point(&ev) else {
+            return;
+        };
+        // Pixels (most mice and touchpads) or lines.
+        let notches = ev.delta_y() / if ev.delta_mode() == 0 { 100.0 } else { 3.0 };
+        let zoom = 1.15f64.powf(-notches.clamp(-6.0, 6.0));
+        move_camera(
+            0.0,
+            0.0,
+            zoom,
+            (x / w).clamp(0.0, 1.0),
+            (y / h).clamp(0.0, 1.0),
+        );
+    };
     let pointer_down = move |ev: PointerEvent| {
-        if ev.button() != 0 || connected.get_untracked().is_none() {
+        let editing = shown.get_untracked() == GameCopy::Local;
+        let middle = ev.button() == 1;
+        if (ev.button() != 0 && !(middle && editing)) || !ready.get_untracked() {
             return;
         }
         let Some((x, y, w, h)) = stage_point(&ev) else {
@@ -1024,12 +2497,17 @@ pub fn LiveEditor(
             (screen_w, inside)
         });
         let _ = h;
+        let moving = !middle
+            && selected.get_untracked().is_some()
+            && (tool.get_untracked() == Tool::Move || inside);
         drag.set_value(Some(Drag {
             start: (x, y),
             last: (x, y),
             scale: screen_w / w.max(1.0),
-            moving: selected.get_untracked().is_some()
-                && (tool.get_untracked() == Tool::Move || inside),
+            moving,
+            // In the editor's copy, dragging anything else looks around.
+            panning: editing && !moving && (middle || tool.get_untracked() == Tool::Select),
+            middle,
             ..Drag::default()
         }));
     };
@@ -1037,11 +2515,20 @@ pub fn LiveEditor(
         let Some(mut d) = drag.get_value() else {
             return;
         };
-        let Some((x, y, _, _)) = stage_point(&ev) else {
+        let Some((x, y, w, h)) = stage_point(&ev) else {
             return;
         };
         if !d.moved && (x - d.start.0).hypot(y - d.start.1) > 3.0 {
             d.moved = true;
+        }
+        if d.moved && d.panning {
+            move_camera(
+                (x - d.last.0) / w.max(1.0),
+                (y - d.last.1) / h.max(1.0),
+                1.0,
+                0.5,
+                0.5,
+            );
         }
         if d.moved && d.moving {
             d.pending.0 += (x - d.last.0) * d.scale;
@@ -1060,7 +2547,9 @@ pub fn LiveEditor(
         };
         if !d.moved {
             drag.set_value(None);
-            if let Some((x, y, w, h)) = stage_point(&ev) {
+            if !d.middle
+                && let Some((x, y, w, h)) = stage_point(&ev)
+            {
                 pick((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0));
             }
             return;
@@ -1083,6 +2572,7 @@ pub fn LiveEditor(
             out: &mut Vec<Row>,
             node: &LiveNode,
             depth: usize,
+            interface: bool,
             open: &HashSet<i64>,
             kids: &HashMap<i64, Vec<LiveNode>>,
         ) {
@@ -1091,29 +2581,48 @@ pub fn LiveEditor(
                 node: node.clone(),
                 depth,
                 open: is_open,
+                interface,
             });
-            if is_open && let Some(list) = kids.get(&node.id) {
+            if !is_open {
+                return;
+            }
+            // Its parts first, as Godot lists a body's CollisionShape2D, then its children.
+            for part in &node.godot.parts {
+                out.push(Row::Part {
+                    id: node.id,
+                    part: part.clone(),
+                    depth: depth + 1,
+                    interface,
+                });
+            }
+            if let Some(list) = kids.get(&node.id) {
                 for child in list {
-                    push(out, child, depth + 1, open, kids);
+                    push(out, child, depth + 1, interface, open, kids);
                 }
             }
         }
         let open = expanded.get();
-        let closed = closed_scenes.get();
+        let open_scenes = open_scenes.get();
+        let interface_open = interface_open.get();
         let mut out = Vec::new();
         children.with(|kids| {
             scenes.with(|list| {
                 for scene in list {
-                    let is_closed = closed.contains(&scene.name);
+                    let is_open = if scene.interface {
+                        interface_open
+                    } else {
+                        open_scenes.contains(&scene.name)
+                    };
                     out.push(Row::Scene {
                         name: scene.name.clone(),
                         active: scene.active,
+                        interface: scene.interface,
                         count: scene.roots.len(),
-                        closed: is_closed,
+                        open: is_open,
                     });
-                    if !is_closed {
+                    if is_open {
                         for root in &scene.roots {
-                            push(&mut out, root, 0, &open, kids);
+                            push(&mut out, root, 0, scene.interface, &open, kids);
                         }
                     }
                 }
@@ -1124,14 +2633,56 @@ pub fn LiveEditor(
     let row_key = |row: &Row| match row {
         Row::Scene {
             name,
-            closed,
+            interface,
+            open,
             count,
             ..
-        } => format!("s{name}:{closed}:{count}"),
-        Row::Node { node, open, depth } => format!(
-            "n{}:{}:{}:{}:{}:{}:{depth}",
-            node.id, node.name, node.active, node.visible, node.kids, open
+        } => format!("s{interface}:{name}:{open}:{count}"),
+        Row::Node {
+            node,
+            open,
+            depth,
+            interface,
+        } => format!(
+            "n{interface}:{}:{}:{}:{}:{}:{}:{}:{}:{depth}",
+            node.id,
+            node.name,
+            node.active,
+            node.visible,
+            node.kids,
+            open,
+            node.godot.type_name,
+            node.godot.parts.len() + node.godot.scripts.len() * 1000
         ),
+        Row::Part {
+            id,
+            part,
+            depth,
+            interface,
+        } => format!(
+            "p{interface}:{id}:{}:{}:{:?}:{depth}",
+            part.full, part.index, part.enabled
+        ),
+    };
+    let toggle_section = move |name: String, interface: bool| {
+        let opening = if interface {
+            interface_open.update(|o| *o = !*o);
+            interface_open.get_untracked()
+        } else {
+            let opening = !open_scenes.with_untracked(|s| s.contains(&name));
+            open_scenes.update(|s| {
+                if opening {
+                    s.insert(name);
+                } else {
+                    s.remove(&name);
+                }
+            });
+            opening
+        };
+        // What's there now: canvases and objects come and go while the game runs.
+        if opening {
+            load_scenes();
+        }
     };
     let toggle_node = move |id: i64| {
         let open = expanded.with_untracked(|e| e.contains(&id));
@@ -1148,12 +2699,19 @@ pub fn LiveEditor(
     };
 
     // --- Inspector ---
-    let member_editor = move |slot: Slot, member: LiveMember| -> AnyView {
+    // `take`: the part of the value a Godot property shows (Position is a 3D position's
+    // x and y…); a change puts it back into the whole value.
+    let member_editor = move |slot: Slot, member: LiveMember, take: Take| -> AnyView {
+        let original = member.clone();
+        let member = take.project(&member);
         let readonly = member.readonly;
         let kind = member.kind.clone();
         let commit = {
-            let (slot, member) = (slot.clone(), member.clone());
-            Callback::new(move |value: Value| set_member(slot.clone(), member.clone(), value))
+            let slot = slot.clone();
+            Callback::new(move |value: Value| {
+                let whole = take.merge(&original.value, value);
+                set_member(slot.clone(), original.clone(), whole);
+            })
         };
         if let Some(error) = &member.error {
             return view! { <span class="insp-error" title=error.clone()>"Can't read this"</span> }
@@ -1391,7 +2949,7 @@ pub fn LiveEditor(
         }
     };
 
-    let component_view = move |c: LiveComponent| {
+    let component_view = move |c: LiveComponent, name: Option<String>| {
         let key = StoredValue::new(format!("{}#{}", c.full, c.index));
         let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
         let slot = Slot {
@@ -1400,10 +2958,11 @@ pub fn LiveEditor(
             public: c.public,
         };
         let enable_slot = slot.clone();
+        let base = name.unwrap_or_else(|| c.type_name.clone());
         let title = if c.index > 0 {
-            format!("{} ({})", c.type_name, c.index + 1)
+            format!("{base} ({})", c.index + 1)
         } else {
-            c.type_name.clone()
+            base
         };
         let members = c.members.clone();
         let empty = members.is_empty();
@@ -1419,7 +2978,7 @@ pub fn LiveEditor(
                         }
                     })
                 >
-                    <span class="insp-arrow">{move || if is_folded() { "▸" } else { "▾" }}</span>
+                    <span class="insp-arrow">{move || arrow(!is_folded())}</span>
                     {c.enabled.map(|on| {
                         let slot = enable_slot.clone();
                         view! {
@@ -1447,7 +3006,7 @@ pub fn LiveEditor(
                                 view! {
                                     <div class="insp-row" class:readonly=m.readonly>
                                         <span class="insp-label" title=tip>{label}</span>
-                                        <div class="insp-value">{member_editor(slot.clone(), m.clone())}</div>
+                                        <div class="insp-value">{member_editor(slot.clone(), m.clone(), Take::All)}</div>
                                     </div>
                                 }
                             })
@@ -1461,17 +3020,95 @@ pub fn LiveEditor(
 
     let profile_name = move || profile.get();
     let has_project = project.with_value(Option::is_some);
+    let is_local = move || shown.get() == GameCopy::Local;
 
-    view! {
-        <div
-            class="live"
-            class:resizing=move || resizing.get()
-            style:grid-template-columns=move || {
-                format!("{}px 8px minmax(0, 1fr) 8px {}px", tree_width.get(), inspector_width.get())
+    // A part (component shown as a child node): selected like a node of its own.
+    let select_part = move |id: i64, part: &GodotPart| {
+        if selected.get_untracked() != Some(id) {
+            select(Some(id), false);
+        }
+        selected_part.set(Some(ComponentRef {
+            full: part.full.clone(),
+            index: part.index,
+        }));
+    };
+    // Its eye in the tree: switches the component on or off.
+    let toggle_part = move |id: i64, part: GodotPart| {
+        let Some(before) = part.enabled else {
+            return;
+        };
+        spawn_local(async move {
+            let args =
+                json!({ "id": id, "type": part.full, "index": part.index, "enabled": !before });
+            match ipc::live::<bool>("enable", args).await {
+                Ok(now) => {
+                    let info = match inspected.get_untracked().filter(|i| i.id == id) {
+                        Some(info) => Some(info),
+                        None => ipc::live::<Inspected>("inspect", json!({ "id": id }))
+                            .await
+                            .ok(),
+                    };
+                    if let Some(parent) = info.as_ref().and_then(|i| i.ancestors.last()) {
+                        load_children(*parent);
+                    } else {
+                        load_scenes();
+                    }
+                    if selected.get_untracked() == Some(id) {
+                        inspect(id, false);
+                    }
+                    if let Some(info) = info
+                        && now != before
+                    {
+                        let public = info
+                            .components
+                            .iter()
+                            .find(|c| c.full == part.full && c.index == part.index)
+                            .is_some_and(|c| c.public);
+                        record(Edit::Enable {
+                            target: target_of(&info),
+                            component: part.full,
+                            index: part.index,
+                            component_public: public,
+                            enabled: now,
+                            before,
+                        });
+                    }
+                }
+                Err(e) => state.notify(e, true),
             }
-        >
-            // The object tree
+        });
+    };
+
+    // The object tree, with the Local/Remote switch on top (as in Godot's Scene dock)
+    let tree = view! {
             <aside class="live-tree">
+                <div class="dock-head">
+                    <span>"Scene"</span>
+                    <div class="segmented copy-switch" role="tablist" aria-label="Which copy of the game">
+                        <button
+                            role="tab"
+                            class:on=move || shown.get() == GameCopy::Local
+                            title="The editor's own copy of the game: open any room in Rooms. What you change here is kept in your mod."
+                            on:click=move |_| show(GameCopy::Local)
+                        >
+                            "Local"
+                        </button>
+                        <button
+                            role="tab"
+                            class:on=move || shown.get() == GameCopy::Remote
+                            class:live=move || remote.with(Option::is_some)
+                            title=move || if remote.with(Option::is_some) {
+                                "The game you're playing, live. What you change here lasts until it closes.".to_owned()
+                            } else {
+                                format!("The game you're playing, while it runs (“{start_label}”).")
+                            }
+                            on:click=move |_| show(GameCopy::Remote)
+                        >
+                            <span class="copy-dot"></span>
+                            "Remote"
+                        </button>
+                    </div>
+                </div>
                 <form class="live-search" on:submit=move |ev| {
                     ev.prevent_default();
                     search();
@@ -1479,9 +3116,9 @@ pub fn LiveEditor(
                     <input
                         class="input small"
                         type="search"
-                        placeholder="Find an object by name…"
+                        placeholder="Filter nodes…"
                         prop:value=move || query.get()
-                        disabled=move || connected.get().is_none()
+                        disabled=move || !ready.get()
                         on:input=move |ev| {
                             query.set(event_target_value(&ev));
                             if query.with_untracked(String::is_empty) {
@@ -1490,13 +3127,22 @@ pub fn LiveEditor(
                         }
                     />
                 </form>
+                <Show when=move || !ready.get()>
+                    <p class="live-tree-empty">
+                        {move || if is_local() {
+                            "The game's objects show here once the editor's copy of the game is open.".to_owned()
+                        } else {
+                            format!("The running game's objects show here while it runs (“{start_label}”).")
+                        }}
+                    </p>
+                </Show>
                 <div class="live-rows" node_ref=tree_box>
                     {move || match found.get() {
                         Some(list) => {
                             let count = list.len();
                             view! {
                                 <div class="live-found-head">
-                                    <span>{format!("{} found", plural(count, "object"))}</span>
+                                    <span>{format!("{} found", plural(count, "node"))}</span>
                                     <button class="icon-button" title="Back to the tree" on:click=move |_| {
                                         found.set(None);
                                         query.set(String::new());
@@ -1506,6 +3152,7 @@ pub fn LiveEditor(
                                     .into_iter()
                                     .map(|f| {
                                         let id = f.id;
+                                        let kind = godot_icon(f.type_name.as_deref().unwrap_or_default());
                                         view! {
                                             <button
                                                 class="live-row found"
@@ -1514,6 +3161,7 @@ pub fn LiveEditor(
                                                 title=format!("{} · {}", f.scene.clone().unwrap_or_default(), f.path)
                                                 on:click=move |_| select(Some(id), true)
                                             >
+                                                {icon(kind)}
                                                 <span class="live-name">{f.name.clone()}</span>
                                                 <span class="live-found-path">{f.path.clone()}</span>
                                             </button>
@@ -1528,62 +3176,121 @@ pub fn LiveEditor(
                                 each=move || rows.get()
                                 key=row_key
                                 children=move |row| match row {
-                                    Row::Scene { name, active, count, closed } => {
-                                        let scene = name.clone();
+                                    Row::Scene { name, active, interface, count, open } => {
+                                        let section = name.clone();
+                                        let (label, title, class, scene_icon) = if interface {
+                                            ("Interface".to_owned(), "Every CanvasLayer of the game's interface (menus, HUD…), the ones drawn on top first. Each is also in its room below.", "interface", "CanvasLayer")
+                                        } else if name == "DontDestroyOnLoad" {
+                                            ("Kept between rooms".to_owned(), "What the game keeps from room to room (the HUD, cameras, managers), like Godot's autoloads.", "autoload", "Node")
+                                        } else if active {
+                                            (name.clone(), "The room being shown: this scene's root", "room", "PackedScene")
+                                        } else {
+                                            (name.clone(), "Another scene loaded with the room", "room", "PackedScene")
+                                        };
                                         view! {
                                             <button
-                                                class="live-scene"
-                                                title=if active { "The active scene" } else { "A loaded scene" }
-                                                on:click=move |_| closed_scenes.update(|s| {
-                                                    if !s.remove(&scene) {
-                                                        s.insert(scene.clone());
-                                                    }
-                                                })
+                                                class=format!("live-scene {class}")
+                                                class:interface=interface
+                                                title=title
+                                                on:click=move |_| toggle_section(section.clone(), interface)
                                             >
-                                                <span class="live-arrow">{if closed { "▸" } else { "▾" }}</span>
-                                                <span class="live-scene-name">{name}</span>
-                                                {active.then(|| view! { <span class="chip">"active"</span> })}
+                                                <span class="live-arrow">{arrow(open)}</span>
+                                                {icon(scene_icon)}
+                                                <span class="live-scene-name">{label}</span>
                                                 <span class="hint">{count}</span>
                                             </button>
                                         }
                                             .into_any()
                                     }
-                                    Row::Node { node, depth, open } => {
+                                    Row::Node { node, depth, open, .. } => {
                                         let id = node.id;
-                                        let shown = node.active;
+                                        let shown_now = node.active;
+                                        let godot = node.godot.clone();
+                                        let has_kids = node.kids > 0 || !godot.parts.is_empty();
+                                        // The Interface group's canvases say where they are.
+                                        let place = node.path.as_ref().map(|path| {
+                                            format!("{} · {path}", node.scene.as_deref().unwrap_or_default())
+                                        });
+                                        let type_name = if godot.type_name.is_empty() { "Node".to_owned() } else { godot.type_name.clone() };
+                                        let title = match place {
+                                            Some(place) => format!("{} ({type_name}) · {place}", node.name),
+                                            None => format!("{} ({type_name})", node.name),
+                                        };
+                                        let scripts = godot.scripts.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
                                         view! {
                                             <div
                                                 class="live-row"
-                                                class:selected=move || selected.get() == Some(id)
+                                                class:selected=move || selected.get() == Some(id) && selected_part.with(Option::is_none)
                                                 class:hidden-object=!node.visible
                                                 data-id=id.to_string()
+                                                title=title
                                                 style:padding-left=format!("{}px", 8 + depth * 14)
                                                 on:click=move |_| select(Some(id), false)
                                             >
                                                 <span
                                                     class="live-arrow"
-                                                    class:empty={node.kids == 0}
+                                                    class:empty=!has_kids
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         toggle_node(id);
                                                     }
                                                 >
-                                                    {if node.kids == 0 { "" } else if open { "▾" } else { "▸" }}
+                                                    {has_kids.then(|| arrow(open))}
                                                 </span>
-                                                <span class=format!("live-icon icon-{}", node.icon)></span>
+                                                {icon(godot_icon(&godot.type_name))}
                                                 <span class="live-name">{node.name.clone()}</span>
-                                                {node.made.then(|| view! { <span class="live-made" title="Added in the live editor">"new"</span> })}
+                                                {node.made.then(|| view! { <span class="live-made" title="Added in the editor">"new"</span> })}
+                                                {(!scripts.is_empty()).then(|| view! {
+                                                    <span class="gd-script" title=format!("Script: {}", scripts.join(", "))>{icon("Script")}</span>
+                                                })}
                                                 <button
                                                     class="live-eye"
-                                                    class:off=!shown
-                                                    title=if shown { "Hide it" } else { "Show it" }
+                                                    class:off=!shown_now
+                                                    title=if shown_now { "Hide it" } else { "Show it" }
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
-                                                        set_active(id, !shown, shown);
+                                                        set_active(id, !shown_now, shown_now);
                                                     }
                                                 >
-                                                    {if shown { "●" } else { "○" }}
+                                                    {eye(shown_now)}
                                                 </button>
+                                            </div>
+                                        }
+                                            .into_any()
+                                    }
+                                    Row::Part { id, part, depth, .. } => {
+                                        let on = part.enabled.unwrap_or(true);
+                                        let (full, index) = (part.full.clone(), part.index);
+                                        let short = part.full.rsplit('.').next().unwrap_or_default().to_owned();
+                                        let label = part.type_name.clone();
+                                        let pick = part.clone();
+                                        let switched = part.clone();
+                                        view! {
+                                            <div
+                                                class="live-row part"
+                                                class:selected=move || selected.get() == Some(id)
+                                                    && selected_part.with(|p| p.as_ref().is_some_and(|p| p.full == full && p.index == index))
+                                                class:hidden-object=!on
+                                                title=format!("{label} (the object's {short})")
+                                                style:padding-left=format!("{}px", 8 + depth * 14)
+                                                on:click=move |_| select_part(id, &pick)
+                                            >
+                                                <span class="live-arrow empty"></span>
+                                                {icon(godot_icon(&part.type_name))}
+                                                <span class="live-name">{part.type_name.clone()}</span>
+                                                {part.enabled.is_some().then(|| view! {
+                                                    <button
+                                                        class="live-eye"
+                                                        class:off=!on
+                                                        title=if on { "Switch it off" } else { "Switch it on" }
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            toggle_part(id, switched.clone());
+                                                        }
+                                                    >
+                                                        {eye(on)}
+                                                    </button>
+                                                })}
                                             </div>
                                         }
                                             .into_any()
@@ -1595,9 +3302,124 @@ pub fn LiveEditor(
                     }}
                 </div>
             </aside>
-            {splitter(tree_width, resizing, Edge::Columns, 160.0, || 640.0, 260.0, "live.tree")}
+    }
+    .into_any();
 
-            // The game
+    // The game's rooms (opened in the editor's copy), like scenes in Godot's FileSystem dock
+    let rooms_view = view! {
+            <section class="live-rooms">
+                <div class="live-rooms-bar">
+                    <input
+                        class="input small live-rooms-search"
+                        type="search"
+                        placeholder="Find a room…"
+                        prop:value=move || room_query.get()
+                        on:input=move |ev| room_query.set(event_target_value(&ev))
+                    />
+                    <select
+                        class="select tiny"
+                        title="The save rooms are opened with (a room looks as it does at that point of the game). The editor's copy never saves."
+                        disabled=move || saves.with(Vec::is_empty)
+                        on:change=move |ev| save_slot.set(event_target_value(&ev).parse::<i64>().ok())
+                    >
+                        <option value="" selected=move || save_slot.get().is_none()>
+                            {move || saves.with(|s| match s.first() {
+                                Some(last) => format!("Save {} (last played)", last.slot),
+                                None => "No saves".to_owned(),
+                            })}
+                        </option>
+                        {move || saves.get().into_iter().map(|s| {
+                            let slot = s.slot;
+                            view! { <option value=slot.to_string() selected=move || save_slot.get() == Some(slot)>{format!("Save {slot}")}</option> }
+                        }).collect_view()}
+                    </select>
+                </div>
+                <div class="live-rooms-list">
+                    {move || {
+                        let Some(list) = rooms.get() else {
+                            return view! {
+                                <p class="live-tree-empty">
+                                    {move || if local_on.get() { "Reading the game's rooms…" } else { "The game's rooms show here once the editor's copy of the game is open." }}
+                                </p>
+                            }
+                                .into_any();
+                        };
+                        let query = room_query.get().trim().to_lowercase();
+                        let here = local_at.with(|a| a.scene.clone());
+                        // Rooms with changes kept in the mod.
+                        let changed: HashSet<String> = edits.with(|v| v.edits.iter().map(|e| match e {
+                            Edit::Set { target, .. } | Edit::Enable { target, .. } | Edit::Active { target, .. } => target.scene.clone(),
+                            Edit::Create { made, .. } => made.scene.clone(),
+                        }).collect());
+                        let mut zones: Vec<(String, Vec<Room>)> = Vec::new();
+                        let matches = |r: &Room| {
+                            query.is_empty()
+                                || r.name.to_lowercase().contains(&query)
+                                || r.zone.as_deref().is_some_and(|z| zone_label(z).to_lowercase().contains(&query))
+                        };
+                        for room in list.into_iter().filter(matches) {
+                            let zone = room
+                                .zone
+                                .as_deref()
+                                .filter(|z| *z != "NONE")
+                                .map(zone_label)
+                                .unwrap_or_else(|| "Other".to_owned());
+                            match zones.iter_mut().find(|(z, _)| *z == zone) {
+                                Some((_, rooms)) => rooms.push(room),
+                                None => zones.push((zone, vec![room])),
+                            }
+                        }
+                        zones.sort_by(|a, b| (a.0 == "Other").cmp(&(b.0 == "Other")).then_with(|| a.0.cmp(&b.0)));
+                        let searching = !query.is_empty();
+                        view! {
+                            <button class="room-row title" title="The game's title screen and menus" on:click=move |_| title_screen()>
+                                {icon("CanvasLayer")}
+                                <span class="live-name">"Title screen"</span>
+                            </button>
+                            {zones.into_iter().map(|(zone, rooms)| {
+                                let key = zone.clone();
+                                let open = searching || open_zones.with(|o| o.contains(&zone));
+                                let count = rooms.len();
+                                view! {
+                                    <button class="room-zone" on:click=move |_| open_zones.update(|o| {
+                                        if !o.remove(&key) {
+                                            o.insert(key.clone());
+                                        }
+                                    })>
+                                        <span class="live-arrow">{arrow(open)}</span>
+                                        {icon("Folder")}
+                                        <span class="room-zone-name">{zone}</span>
+                                        <span class="hint">{count}</span>
+                                    </button>
+                                    {open.then(|| rooms.into_iter().map(|room| {
+                                        let name = room.name.clone();
+                                        let current = here.as_deref() == Some(room.name.as_str());
+                                        let has_changes = changed.contains(&room.name);
+                                        view! {
+                                            <button
+                                                class="room-row"
+                                                class:current=current
+                                                title="Open this room in the editor's copy of the game"
+                                                on:click=move |_| open_room(name.clone())
+                                            >
+                                                {icon("PackedScene")}
+                                                <span class="live-name">{room.name.clone()}</span>
+                                                {has_changes.then(|| view! { <span class="room-changed" title="Your mod changes something here"></span> })}
+                                            </button>
+                                        }
+                                    }).collect_view())}
+                                }
+                            }).collect_view()}
+                        }
+                            .into_any()
+                    }}
+                </div>
+            </section>
+    }
+    .into_any();
+
+    // The game: toolbar, room tabs (Local) and picture
+    let game = view! {
             <div class="live-center">
                 <div class="live-toolbar">
                     <div class="segmented" title="What dragging in the picture does">
@@ -1611,7 +3433,7 @@ pub fn LiveEditor(
                     <select
                         class="select tiny"
                         title="Game speed"
-                        disabled=move || connected.get().is_none()
+                        disabled=move || !ready.get()
                         on:change=move |ev| {
                             if let Ok(scale) = event_target_value(&ev).parse::<f64>() {
                                 set_speed(scale);
@@ -1636,14 +3458,14 @@ pub fn LiveEditor(
                     <div class="add-wrap">
                         <button
                             class="button small"
-                            disabled=move || connected.get().is_none()
+                            disabled=move || !ready.get()
                             on:click=move |_| adding.update(|a| *a = !*a)
                         >
                             "+ Add"
                         </button>
                         <Show when=move || adding.get()>
                             <div class="add-menu card" on:mouseleave=move |_| adding.set(false)>
-                                <p class="hint">"Added inside the selected object (a canvas always goes on top)."</p>
+                                <p class="hint">"Added inside the selected node (a CanvasLayer always goes on top)."</p>
                                 {ELEMENTS
                                     .iter()
                                     .map(|(kind, label)| {
@@ -1654,47 +3476,140 @@ pub fn LiveEditor(
                             </div>
                         </Show>
                     </div>
-                    {has_project.then(|| view! {
+                    <Show when=move || is_local() && local_on.get()>
                         <button
-                            class="rec"
-                            class:on=move || recording.get()
-                            title="While on, what you change here is kept in your mod (see Changes below)"
-                            on:click=move |_| recording.update(|r| *r = !*r)
+                            class="button small"
+                            title="Show the whole room (F)"
+                            on:click=move |_| frame_room()
                         >
-                            <span class="rec-dot"></span>
-                            {move || if recording.get() { "Recording into the mod" } else { "Not recording" }}
+                            "Frame room"
                         </button>
+                        <Show when=move || remote.with(Option::is_some)>
+                            <button
+                                class="button small"
+                                title="Open the room the player is in, seen as the player sees it"
+                                on:click=move |_| to_player()
+                            >
+                                "Go to the player"
+                            </button>
+                        </Show>
+                    </Show>
+                    {has_project.then(|| view! {
+                        <Show when=move || !is_local()>
+                            <button
+                                class="rec"
+                                class:on=move || keep_remote.get()
+                                title="Off: changes here last until the game closes. On: they're kept in your mod too (see Changes below)."
+                                on:click=move |_| keep_remote.update(|r| *r = !*r)
+                            >
+                                <span class="rec-dot"></span>
+                                {move || if keep_remote.get() { "Keeping in the mod" } else { "This run only" }}
+                            </button>
+                        </Show>
                     })}
                     <span class="live-game hint">
-                        {move || connected.get().map(|h| {
-                            let size = h.screen.iter().map(u32::to_string).collect::<Vec<_>>().join("×");
-                            format!("{} · Unity {} · {size}", h.game, h.unity)
-                        })}
+                        {move || if is_local() {
+                            if !local_on.get() {
+                                return Some("Local · opening…".to_owned());
+                            }
+                            let at = local_at.get();
+                            let here = at.scene.clone().unwrap_or_default();
+                            let going = at.going_to.clone().filter(|g| !g.is_empty() && *g != here);
+                            Some(match going {
+                                Some(scene) => format!("Local · opening {scene}…"),
+                                None if !at.gameplay => "Local · title screen (open a room in Rooms)".to_owned(),
+                                None => format!("Local · {here}"),
+                            })
+                        } else {
+                            remote.get().map(|h| {
+                                let size = h.screen.iter().map(u32::to_string).collect::<Vec<_>>().join("×");
+                                format!("Remote · {} · Unity {} · {size}", h.game, h.unity)
+                            })
+                        }}
                     </span>
                 </div>
-                <section class="live-view" node_ref=view_box>
-                    <Show
-                        when=move || connected.get().is_some()
-                        fallback=move || view! {
+                <Show when=move || is_local() && room_tabs.with(|t| !t.is_empty())>
+                    <div class="room-tabs" role="tablist">
+                        <For
+                            each=move || room_tabs.get()
+                            key=|name| name.clone()
+                            children=move |name| {
+                                let (here, to_open, to_close) = (name.clone(), name.clone(), name.clone());
+                                view! {
+                                    <div
+                                        class="room-tab"
+                                        class:on=move || local_at.with(|a| a.scene.as_deref() == Some(here.as_str()))
+                                        role="tab"
+                                        on:click=move |_| open_room(to_open.clone())
+                                    >
+                                        {icon("PackedScene")}
+                                        <span>{name}</span>
+                                        <button
+                                            class="tab-close"
+                                            title="Close the tab"
+                                            on:click=move |ev| {
+                                                ev.stop_propagation();
+                                                close_tab(to_close.clone());
+                                            }
+                                        >
+                                            "×"
+                                        </button>
+                                    </div>
+                                }
+                            }
+                        />
+                    </div>
+                </Show>
+                <section class="live-view" node_ref=view_box tabindex="-1" on:keydown=move |ev: KeyboardEvent| {
+                    if ev.key() == "f" && !ev.ctrl_key() && is_local() && local_on.get_untracked() {
+                        frame_room();
+                    }
+                }>
+                    {move || (is_local() && !local_on.get()).then(|| match opening.get() {
+                        Opening::Failed(problem) => view! {
                             <div class="live-waiting">
                                 <div class="live-waiting-icon"></div>
-                                <h3>"Start the game to edit it live"</h3>
-                                <p>
-                                    {move || format!(
-                                        "The live editor works inside the running game. “{start_label}” starts it with the “{}” profile and the live editor.",
-                                        profile_name()
-                                    )}
-                                </p>
-                                <button class="button primary" disabled=move || state.busy.get() on:click=move |_| start.run(())>
-                                    {start_label}
+                                <h3>"The editor's copy of the game isn't open"</h3>
+                                <p>{problem}</p>
+                                <button class="button primary" on:click=move |_| opening.set(Opening::Idle)>
+                                    "Try again"
                                 </button>
-                                <p class="hint">{move || status.get()}</p>
                             </div>
                         }
-                    >
+                            .into_any(),
+                        _ => view! {
+                            <div class="live-waiting">
+                                <div class="live-waiting-icon opening"></div>
+                                <h3>"Opening the editor's copy of the game"</h3>
+                                <p>
+                                    "The editor runs its own copy of the game, out of sight. Open any room in Rooms and change it: what you change is kept in your mod. Scroll to zoom, drag empty space to look around."
+                                </p>
+                                <p class="hint">"This takes about half a minute (longer the first time). It never saves your game."</p>
+                            </div>
+                        }
+                            .into_any(),
+                    })}
+                    {move || (!is_local() && remote.with(Option::is_none)).then(|| view! {
+                        <div class="live-waiting">
+                            <div class="live-waiting-icon"></div>
+                            <h3>"Start the game to see it here"</h3>
+                            <p>
+                                {move || format!(
+                                    "Remote shows the game you're playing, live. “{start_label}” starts it with the “{}” profile.",
+                                    profile_name()
+                                )}
+                            </p>
+                            <button class="button primary" disabled=move || state.busy.get() on:click=move |_| start.run(())>
+                                {start_label}
+                            </button>
+                            <p class="hint">{move || status.get()}</p>
+                        </div>
+                    })}
+                    <Show when=move || ready.get()>
                         <div
                             class="live-stage"
                             class:moving=move || tool.get() == Tool::Move
+                            class:looking=move || is_local() && tool.get() == Tool::Select
                             node_ref=stage
                             style:width=move || fit.get().map(|(w, _, _)| format!("{w}px"))
                             style:height=move || fit.get().map(|(_, h, _)| format!("{h}px"))
@@ -1702,6 +3617,8 @@ pub fn LiveEditor(
                             on:pointermove=pointer_move
                             on:pointerup=pointer_up
                             on:pointercancel=move |_| drag.set_value(None)
+                            on:wheel=wheel
+                            on:contextmenu=open_under
                         >
                             <img
                                 class="live-frame"
@@ -1724,6 +3641,23 @@ pub fn LiveEditor(
                                     }
                                 })
                             }}
+                            // The outline of what's hovered in the right-click list
+                            {move || {
+                                let id = hovered.get()?;
+                                let scale = fit.get()?.2;
+                                let b = under.with(|u| {
+                                    u.as_ref()?.items.as_ref()?.iter().find(|f| f.id == id)?.bounds.clone()
+                                })?;
+                                (b.len() == 4).then(|| view! {
+                                    <div
+                                        class="live-hover"
+                                        style:left=format!("{}px", b[0] * scale)
+                                        style:top=format!("{}px", b[1] * scale)
+                                        style:width=format!("{}px", (b[2] * scale).max(2.0))
+                                        style:height=format!("{}px", (b[3] * scale).max(2.0))
+                                    ></div>
+                                })
+                            }}
                             <Show when=move || frame.with(|f| f.is_none())>
                                 <p class="live-loading">"Waiting for the game's picture…"</p>
                             </Show>
@@ -1731,31 +3665,120 @@ pub fn LiveEditor(
                     </Show>
                 </section>
                 <p class="live-help hint">
-                    "Click something to select it · click the same spot again for what's underneath · drag the selected thing to move it"
+                    {move || if is_local() {
+                        "Click to select what's in front · click again for what's behind · right-click to list everything there · drag the selection to move it · scroll to zoom · drag empty space to look around · F frames the room"
+                    } else {
+                        "The running game · click to select what's in front · click again for what's behind · right-click to list everything there · drag the selection to move it"
+                    }}
                 </p>
             </div>
-            {splitter(inspector_width, resizing, Edge::ColumnsRight, 240.0, || 760.0, 340.0, "live.inspector")}
+    }
+    .into_any();
 
-            // The inspector
-            <aside class="live-inspector" node_ref=inspector_box>
+    // A Godot class's section of the inspector; `visible` adds CanvasItem's Visible.
+    let section_view = move |section: GodotSection, visible: Option<(bool, Callback<bool>)>| {
+        let key = StoredValue::new(format!("gd:{}", section.class));
+        let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
+        let class = section.class;
+        let mut groups = section.groups;
+        if visible.is_some() && !groups.iter().any(|(g, _)| *g == "Visibility") {
+            groups.push(("Visibility", Vec::new()));
+        }
+        let groups = StoredValue::new(groups);
+        view! {
+            <section class="gd-class">
+                <header class="gd-class-head" on:click=move |_| folded.update(|f| {
+                    let k = key.get_value();
+                    if !f.remove(&k) {
+                        f.insert(k);
+                    }
+                })>
+                    <span class="insp-arrow">{move || arrow(!is_folded())}</span>
+                    {icon(godot_icon(class))}
+                    <span>{class}</span>
+                </header>
+                <Show when=move || !is_folded()>
+                    {groups.get_value().into_iter().map(|(group, rows)| {
+                        // Godot's CanvasItem › Visibility › Visible, for the node (or part) itself.
+                        let visible_row = (group == "Visibility").then_some(visible).flatten().map(|(on, set)| view! {
+                            <div class="insp-row">
+                                <span class="insp-label" title="Shown in the game">"Visible"</span>
+                                <div class="insp-value">
+                                    <input type="checkbox" class="insp-check" prop:checked=on on:change=move |ev| set.run(event_target_checked(&ev))/>
+                                </div>
+                            </div>
+                        });
+                        view! {
+                            <div class="gd-group">
+                                {(!group.is_empty()).then(|| view! { <p class="gd-group-name">{group}</p> })}
+                                {visible_row}
+                                {rows.into_iter().map(|r| view! {
+                                    <div class="insp-row" class:readonly=r.member.readonly>
+                                        <span class="insp-label" title=format!("{} ({})", r.member.name, r.slot.full)>{r.label}</span>
+                                        <div class="insp-value">{member_editor(r.slot.clone(), r.member.clone(), r.take)}</div>
+                                    </div>
+                                }).collect_view()}
+                            </div>
+                        }
+                    }).collect_view()}
+                </Show>
+            </section>
+        }
+    };
+
+    let inspector = view! {
+            <aside class="live-inspector">
+                <div class="dock-head"><span>"Inspector"</span></div>
+                <div class="live-inspector-body" node_ref=inspector_box>
                 {move || match (inspected.get(), inspect_error.get()) {
                     (Some(info), _) => {
                         let id = info.id;
                         let active = info.active;
+                        let part = selected_part.get();
                         let path = format!("{} · {}", info.scene, info.path);
                         let copy_path = info.path.clone();
                         let rename_info = info.clone();
                         let delete_info = info.clone();
+                        let part_component = part.as_ref().and_then(|p| {
+                            info.components.iter().find(|c| c.full == p.full && c.index == p.index).cloned()
+                        });
+                        let part_type = part.as_ref().and_then(|p| {
+                            info.godot.parts.iter().find(|g| g.full == p.full && g.index == p.index).map(|g| g.type_name.clone())
+                        });
+                        let node_type = part_type.clone().unwrap_or_else(|| {
+                            if info.godot.type_name.is_empty() { "Node".to_owned() } else { info.godot.type_name.clone() }
+                        });
+                        let mut sections = godot_sections(&info, part.as_ref());
+                        // Visible: the object shown or hidden; for a part, the component on or off.
+                        let visible: Option<(bool, Callback<bool>)> = match &part_component {
+                            Some(c) => c.enabled.map(|on| {
+                                let slot = Slot { full: c.full.clone(), index: c.index, public: c.public };
+                                (on, Callback::new(move |now: bool| set_enabled(slot.clone(), now, on)))
+                            }),
+                            None => Some((active, Callback::new(move |now: bool| set_active(id, now, active)))),
+                        };
+                        if visible.is_some() && !sections.iter().any(|s| s.class == "CanvasItem") {
+                            sections.push(GodotSection { class: "CanvasItem", groups: Vec::new() });
+                        }
+                        let scripts: Vec<(LiveComponent, String)> = if part.is_some() {
+                            Vec::new()
+                        } else {
+                            info.godot.scripts.iter().filter_map(|s| {
+                                info.components.iter().find(|c| c.full == s.full && c.index == s.index).map(|c| (c.clone(), s.name.clone()))
+                            }).collect()
+                        };
+                        let details: Vec<LiveComponent> = match &part_component {
+                            Some(c) => vec![c.clone()],
+                            None => info.components.clone(),
+                        };
+                        let shown_name = match &part_type {
+                            Some(t) => format!("{t} (on {})", info.name),
+                            None => info.name.clone(),
+                        };
                         view! {
                             <div class="insp-head">
-                                <input
-                                    type="checkbox"
-                                    class="insp-check"
-                                    title="Shown in the game"
-                                    prop:checked=active
-                                    on:change=move |ev| set_active(id, event_target_checked(&ev), active)
-                                />
-                                {if info.made {
+                                {icon(godot_icon(&node_type))}
+                                {if info.made && part.is_none() {
                                     view! {
                                         <input
                                             class="input small insp-name-input"
@@ -1766,9 +3789,10 @@ pub fn LiveEditor(
                                     }
                                         .into_any()
                                 } else {
-                                    view! { <h3 class="insp-name">{info.name.clone()}</h3> }.into_any()
+                                    view! { <h3 class="insp-name">{shown_name}</h3> }.into_any()
                                 }}
-                                {info.made.then(|| view! {
+                                <span class="chip gd-type">{node_type.clone()}</span>
+                                {(info.made && part.is_none()).then(|| view! {
                                     <button class="button small danger" on:click=move |_| delete(delete_info.clone())>"Delete"</button>
                                 })}
                             </div>
@@ -1790,14 +3814,26 @@ pub fn LiveEditor(
                                     "⧉"
                                 </button>
                             </div>
-                            <div class="insp-meta">
-                                <span class="hint">{format!("Layer {}", info.layer)}</span>
-                                <label class="insp-all">
-                                    <input type="checkbox" prop:checked=move || show_all.get() on:change=move |ev| show_all.set(event_target_checked(&ev))/>
-                                    "Show private fields"
-                                </label>
-                            </div>
-                            {info.components.into_iter().map(component_view).collect_view()}
+                            {sections.into_iter().map(|s| {
+                                let vis = if s.class == "CanvasItem" { visible } else { None };
+                                section_view(s, vis)
+                            }).collect_view()}
+                            {scripts.into_iter().map(|(c, name)| view! {
+                                <div class="gd-script-section">
+                                    {component_view(c, Some(format!("Script · {name}")))}
+                                </div>
+                            }).collect_view()}
+                            <details class="gd-unity">
+                                <summary>"Unity details"</summary>
+                                <div class="insp-meta">
+                                    <span class="hint">{format!("Layer {}", info.layer)}</span>
+                                    <label class="insp-all">
+                                        <input type="checkbox" prop:checked=move || show_all.get() on:change=move |ev| show_all.set(event_target_checked(&ev))/>
+                                        "Show private fields"
+                                    </label>
+                                </div>
+                                {details.into_iter().map(|c| component_view(c, None)).collect_view()}
+                            </details>
                         }
                             .into_any()
                     }
@@ -1807,13 +3843,102 @@ pub fn LiveEditor(
                     }
                     (None, None) => view! {
                         <div class="live-empty">
-                            <h3>"Inspector"</h3>
-                            <p>"Click something in the game picture, or pick it in the tree, to see and change everything about it."</p>
+                            <p>"Click something in the game picture, or pick a node in the tree, to see and change everything about it."</p>
                         </div>
                     }
                         .into_any(),
                 }}
+                </div>
             </aside>
+    }
+    .into_any();
+
+    let overlays = view! {
+            // Everything under the pointer (right-click on the picture)
+            {move || under_at.get().map(|(x, y)| {
+                let (w, h) = (
+                    window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0),
+                    window().inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(800.0),
+                );
+                // Opens toward the side with room.
+                let left = x + 300.0 <= w;
+                let down = y <= h * 0.55;
+                view! {
+                    <div
+                        class="under-backdrop"
+                        on:click=move |_| close_under()
+                        on:contextmenu=move |ev| {
+                            ev.prevent_default();
+                            close_under();
+                        }
+                    ></div>
+                    <div
+                        class="under-menu card"
+                        node_ref=under_menu
+                        tabindex="-1"
+                        role="menu"
+                        aria-label="Everything under the pointer"
+                        style:left=if left { format!("{x}px") } else { "auto".to_owned() }
+                        style:right=if left { "auto".to_owned() } else { format!("{}px", w - x) }
+                        style:top=if down { format!("{y}px") } else { "auto".to_owned() }
+                        style:bottom=if down { "auto".to_owned() } else { format!("{}px", h - y) }
+                        style:max-height=format!("{}px", if down { h - y } else { y } - 12.0)
+                        on:keydown=move |ev: KeyboardEvent| match ev.key().as_str() {
+                            "Escape" => {
+                                ev.prevent_default();
+                                close_under();
+                            }
+                            "ArrowDown" | "ArrowUp" => {
+                                ev.prevent_default();
+                                step_under(ev.key() == "ArrowDown");
+                            }
+                            _ => {}
+                        }
+                    >
+                        <p class="under-title">"Everything here, topmost first"</p>
+                        <div class="under-list">
+                            {move || match under.with(|u| u.as_ref().and_then(|u| u.items.clone())) {
+                                None => view! { <p class="under-note">"Looking…"</p> }.into_any(),
+                                Some(list) if list.is_empty() => {
+                                    view! { <p class="under-note">"Nothing here."</p> }.into_any()
+                                }
+                                Some(list) => {
+                                    let mut group = None;
+                                    list.into_iter()
+                                        .map(|f| {
+                                            // "Interface" and "World" headings, interface first.
+                                            let heading = (group != Some(f.ui))
+                                                .then_some(if f.ui { "Interface" } else { "World" });
+                                            group = Some(f.ui);
+                                            let id = f.id;
+                                            let kind = godot_icon(f.type_name.as_deref().unwrap_or_default());
+                                            let place = format!("{} · {}", f.scene.clone().unwrap_or_default(), f.path);
+                                            view! {
+                                                {heading.map(|h| view! { <p class="under-group">{h}</p> })}
+                                                <button
+                                                    class="under-item"
+                                                    class:selected=move || selected.get() == Some(id)
+                                                    role="menuitem"
+                                                    title=place
+                                                    on:mouseenter=move |_| hovered.set(Some(id))
+                                                    on:mouseleave=move |_| hovered.set(None)
+                                                    on:focus=move |_| hovered.set(Some(id))
+                                                    on:click=move |_| choose_under(id)
+                                                >
+                                                    {icon(kind)}
+                                                    <span class="under-name">{f.name.clone()}</span>
+                                                    {parent_name(&f.path).map(|p| view! { <span class="under-parent">{format!("in {p}")}</span> })}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()
+                                        .into_any()
+                                }
+                            }}
+                        </div>
+                    </div>
+                }
+            })}
 
             // Picking a sprite, font… the game has loaded
             {move || picker.get().map(|p| {
@@ -1856,7 +3981,15 @@ pub fn LiveEditor(
                     </div>
                 }
             })}
-        </div>
+    }
+    .into_any();
+
+    LiveParts {
+        tree,
+        rooms: rooms_view,
+        game,
+        inspector,
+        overlays,
     }
 }
 
@@ -1896,8 +4029,8 @@ pub fn ChangesView(
                 if view.edits.is_empty() {
                     return view! {
                         <p class="log-empty">
-                            "No changes yet. Change something in the Live game tab while recording, and it's kept here and "
-                            "written into your mod (LiveEdits/LiveEdits.cs), so players get it too."
+                            "No changes yet. Change something on the Game screen while recording, and it's kept here and "
+                            "written into your mod's code, so players get it too."
                         </p>
                     }
                         .into_any();
@@ -1976,5 +4109,16 @@ mod tests {
         assert_eq!(number_text(0.123456), "0.1235");
         assert_eq!(hex_color(&[1.0, 0.5, 0.0, 1.0]), "#ff8000");
         assert_eq!(parse_hex("#ff8000"), Some([1.0, 128.0 / 255.0, 0.0]));
+    }
+
+    #[test]
+    fn parent_names() {
+        assert_eq!(
+            parent_name("UICanvas/Menu/Start#1/Text").as_deref(),
+            Some("Start (2)")
+        );
+        assert_eq!(parent_name("A\\/B/C").as_deref(), Some("A/B"));
+        assert_eq!(parent_name("Top\\/Level"), None);
+        assert_eq!(parent_name("Hud"), None);
     }
 }

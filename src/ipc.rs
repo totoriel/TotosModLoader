@@ -442,6 +442,9 @@ pub struct LiveHello {
 pub struct LiveScene {
     pub name: String,
     pub active: bool,
+    /// The "Interface" group: every top-level canvas, whatever scene it's in.
+    #[serde(default)]
+    pub interface: bool,
     pub roots: Vec<LiveNode>,
 }
 
@@ -460,6 +463,48 @@ pub struct LiveNode {
     pub scene: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    /// How a Godot project has it (bridge/GodotNodes.cs).
+    #[serde(default)]
+    pub godot: GodotNode,
+}
+
+/// An object as a Godot node: its type, the components it shows itself, its other
+/// components as child nodes, and the game's code on it (its script).
+#[derive(Clone, PartialEq, Deserialize, Default)]
+pub struct GodotNode {
+    #[serde(rename = "type", default)]
+    pub type_name: String,
+    #[serde(default)]
+    pub own: Vec<ComponentRef>,
+    #[serde(default)]
+    pub parts: Vec<GodotPart>,
+    #[serde(default)]
+    pub scripts: Vec<GodotScript>,
+}
+
+/// Which component: its full type name, and which one of that type on the object.
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Debug)]
+pub struct ComponentRef {
+    pub full: String,
+    pub index: u32,
+}
+
+/// A component shown as a child node (a collider as CollisionShape2D…).
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct GodotPart {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub full: String,
+    pub index: u32,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct GodotScript {
+    pub name: String,
+    pub full: String,
+    pub index: u32,
 }
 
 /// A search result, or an object under the mouse.
@@ -472,6 +517,19 @@ pub struct LiveFound {
     pub scene: Option<String>,
     #[serde(default = "yes")]
     pub visible: bool,
+    /// For objects under the mouse: the tree's icon for it.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// For objects under the mouse: its box on the game's screen (x, y from the
+    /// top-left, width, height).
+    #[serde(default, rename = "box")]
+    pub bounds: Option<Vec<f64>>,
+    /// For objects under the mouse: part of the interface (drawn over the world).
+    #[serde(default)]
+    pub ui: bool,
+    /// Its Godot node type.
+    #[serde(rename = "type", default)]
+    pub type_name: Option<String>,
 }
 
 fn yes() -> bool {
@@ -490,7 +548,12 @@ pub struct Inspected {
     pub layer: String,
     pub made: bool,
     pub ancestors: Vec<i64>,
+    /// The outermost canvas it's on (itself included), if it's interface.
+    #[serde(default)]
+    pub canvas: Option<i64>,
     pub components: Vec<LiveComponent>,
+    #[serde(default)]
+    pub godot: GodotNode,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -541,6 +604,23 @@ pub struct LiveMoved {
 
 /// The backend's answer while the game isn't running with the live editor.
 pub const LIVE_NOT_RUNNING: &str = "The game isn't running with the live editor.";
+/// The backend's answer while the editor's copy of the game (Local) isn't connected.
+pub const LOCAL_NOT_OPEN: &str = "The editor's copy of the game isn't open yet.";
+
+/// A room of the game (bridge/ViewMode.cs's "rooms").
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct Room {
+    pub name: String,
+    /// Its area on the game's map ("BONETOWN"…), if the map has it.
+    #[serde(default)]
+    pub zone: Option<String>,
+}
+
+/// A save slot on this computer ("saves"), the last played first.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct SaveSlot {
+    pub slot: i64,
+}
 
 /// The header that comes with each picture of the game.
 #[derive(Clone, PartialEq, Deserialize)]
@@ -627,25 +707,135 @@ pub async fn live_disconnect() {
     let _: Result<(), String> = invoke("live_disconnect", &()).await;
 }
 
-/// Asks the game's live editor something (bridge/Commands.cs lists what).
+/// Where a copy of the game is (bridge/ViewMode.cs's "view-state").
+#[derive(Clone, PartialEq, Deserialize, Default)]
+pub struct CopyState {
+    #[serde(default)]
+    pub scene: Option<String>,
+    #[serde(default)]
+    pub gameplay: bool,
+    #[serde(default, rename = "goingTo")]
+    pub going_to: Option<String>,
+    /// The save loaded (0 for none).
+    #[serde(default)]
+    pub slot: Option<i64>,
+    /// The game's state ("MAIN_MENU", "PLAYING"…).
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// The live editor's two copies of the game (src-tauri/src/lib.rs `local_status`).
+#[derive(Clone, PartialEq, Deserialize, Default)]
+pub struct LiveStatus {
+    /// Whether the editor's copy (Local) runs…
+    pub running: bool,
+    /// …and is connected.
+    pub local: bool,
+    /// Whether the played copy (Remote) is connected.
+    pub remote: bool,
+    #[serde(default)]
+    pub state: Option<CopyState>,
+}
+
+/// Which copy of the game the live editor shows: its own (Local) or the one being
+/// played (Remote), like Godot's Local and Remote scene trees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameCopy {
+    Local,
+    Remote,
+}
+
+thread_local! {
+    static SHOWN: std::cell::Cell<GameCopy> = const { std::cell::Cell::new(GameCopy::Local) };
+}
+
+/// Says which copy [`live`] asks from now on (the live editor's Local/Remote switch).
+pub fn show_copy(copy: GameCopy) {
+    SHOWN.with(|c| c.set(copy));
+}
+
+pub fn shown_copy() -> GameCopy {
+    SHOWN.with(std::cell::Cell::get)
+}
+
+/// Starts the editor's copy of the game (Local), if it isn't running.
+pub async fn start_local_copy() -> Result<String, String> {
+    invoke("start_local_copy", &()).await
+}
+
+/// Closes the editor's copy of the game.
+pub async fn stop_local_copy() {
+    let _: Result<(), String> = invoke("stop_local_copy", &()).await;
+}
+
+/// Whether the copies run and are connected (connecting to Local once it's up).
+pub async fn local_status() -> Result<LiveStatus, String> {
+    invoke("local_status", &()).await
+}
+
+/// Takes the editor's copy to the player's room.
+pub async fn local_to_player() -> Result<serde_json::Value, String> {
+    invoke("local_to_player", &()).await
+}
+
+/// Runs code in the game (the workspace's console): `language` is "lua" or "python".
+pub async fn script_console(language: &str, code: &str) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        code: &'a str,
+    }
+    let command = if language == "python" {
+        "python_console"
+    } else {
+        "lua_console"
+    };
+    invoke(command, &Args { code }).await
+}
+
+/// Asks the game's live editor something (bridge/Commands.cs lists what), in the copy
+/// the live editor shows (see [`show_copy`]).
 pub async fn live<R: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result<R, String> {
+    live_on(shown_copy(), cmd, args).await
+}
+
+/// The same, in a given copy.
+pub async fn live_on<R: DeserializeOwned>(
+    copy: GameCopy,
+    cmd: &str,
+    args: serde_json::Value,
+) -> Result<R, String> {
     #[derive(Serialize)]
     struct Args<'a> {
         cmd: &'a str,
         args: serde_json::Value,
+        copy: GameCopy,
     }
-    invoke("live_request", &Args { cmd, args }).await
+    invoke("live_request", &Args { cmd, args, copy }).await
 }
 
-/// A picture of the game: its header, and the JPEG as a `blob:` URL (revoke it
-/// with `web_sys::Url::revoke_object_url` once replaced).
-pub async fn live_frame(width: u32, select: Option<i64>) -> Result<(FrameHeader, String), String> {
+/// A picture of a copy of the game: its header, and the JPEG as a `blob:` URL (revoke
+/// it with `web_sys::Url::revoke_object_url` once replaced).
+pub async fn live_frame(
+    copy: GameCopy,
+    width: u32,
+    select: Option<i64>,
+) -> Result<(FrameHeader, String), String> {
     #[derive(Serialize)]
     struct Args {
         width: u32,
         select: Option<i64>,
+        copy: GameCopy,
     }
-    let buffer = invoke_raw("live_frame", &Args { width, select }).await?;
+    let buffer = invoke_raw(
+        "live_frame",
+        &Args {
+            width,
+            select,
+            copy,
+        },
+    )
+    .await?;
     let bytes = js_sys::Uint8Array::new(&buffer);
     let length = bytes.length();
     if length < 4 {
@@ -877,6 +1067,37 @@ pub struct SdkStatus {
     pub source: Option<String>,
 }
 
+/// Whether Rust can build mods (src-tauri/src/rust.rs).
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct RustStatus {
+    pub ready: bool,
+    pub version: Option<String>,
+    /// "system" or "launcher".
+    pub source: Option<String>,
+    /// Rust is there but can't build for WebAssembly yet.
+    pub needs_target: bool,
+    /// rust-analyzer (code suggestions) is there.
+    pub analyzer: bool,
+    /// rustup is there, to add what's missing.
+    pub rustup: bool,
+}
+
+/// A Rust mod built after a save, for the running game ("rust-built").
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct RustBuilt {
+    pub project: String,
+    pub success: bool,
+    pub sent: bool,
+    pub message: String,
+    pub problems: Vec<Problem>,
+}
+
+/// What rustup says while it sets Rust up ("rust-setup").
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct RustSetupLine {
+    pub line: String,
+}
+
 #[derive(Clone, PartialEq, Deserialize)]
 pub struct SetupProgress {
     pub stage: String,
@@ -894,6 +1115,47 @@ pub struct ProjectInfo {
     pub description: String,
     pub website_url: String,
     pub dev_profile: String,
+    /// "csharp", "lua", "python" or "rust".
+    pub kind: String,
+}
+
+impl ProjectInfo {
+    pub fn is_lua(&self) -> bool {
+        self.kind == "lua"
+    }
+
+    pub fn is_python(&self) -> bool {
+        self.kind == "python"
+    }
+
+    pub fn is_rust(&self) -> bool {
+        self.kind == "rust"
+    }
+
+    /// A mod written in a script language (Lua, Python), with nothing to compile.
+    pub fn is_script(&self) -> bool {
+        self.is_lua() || self.is_python()
+    }
+
+    /// The language as modders know it: "C#", "Lua", "Python", "Rust".
+    pub fn language_name(&self) -> &'static str {
+        match self.kind.as_str() {
+            "lua" => "Lua",
+            "python" => "Python",
+            "rust" => "Rust",
+            _ => "C#",
+        }
+    }
+
+    /// The file every mod of its kind starts from.
+    pub fn entry_file(&self) -> Option<&'static str> {
+        match self.kind.as_str() {
+            "lua" => Some("main.lua"),
+            "python" => Some("main.py"),
+            "rust" => Some("src/lib.rs"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -976,15 +1238,27 @@ pub async fn setup_modding() -> Result<SdkStatus, String> {
     invoke("setup_modding", &()).await
 }
 
+pub async fn rust_status() -> Result<RustStatus, String> {
+    invoke("rust_status", &()).await
+}
+
+/// Installs Rust for the launcher, or adds what the PC's Rust lacks (what rustup says
+/// comes as "rust-setup").
+pub async fn setup_rust() -> Result<RustStatus, String> {
+    invoke("setup_rust", &()).await
+}
+
 pub async fn list_projects() -> Result<Vec<ProjectInfo>, String> {
     invoke("list_projects", &()).await
 }
 
+/// `language` is "csharp", "lua", "python" or "rust"; `hook_style` only matters for C#.
 pub async fn create_project(
     name: &str,
     author: &str,
     description: &str,
     hook_style: &str,
+    language: &str,
 ) -> Result<ProjectInfo, String> {
     #[derive(Serialize)]
     struct Request<'a> {
@@ -992,6 +1266,7 @@ pub async fn create_project(
         author: &'a str,
         description: &'a str,
         hook_style: &'a str,
+        language: &'a str,
     }
     #[derive(Serialize)]
     struct Args<'a> {
@@ -1002,6 +1277,7 @@ pub async fn create_project(
         author,
         description,
         hook_style,
+        language,
     };
     invoke("create_project", &Args { request }).await
 }
@@ -1014,7 +1290,9 @@ pub async fn read_project_file(id: &str, path: &str) -> Result<FileContent, Stri
     invoke("read_project_file", &IdPath { id, path }).await
 }
 
-pub async fn write_project_file(id: &str, path: &str, text: &str) -> Result<(), String> {
+/// Saves a file. True when a script mod's file was also copied into its test profile
+/// (where the running game picks it up).
+pub async fn write_project_file(id: &str, path: &str, text: &str) -> Result<bool, String> {
     #[derive(Serialize)]
     struct Args<'a> {
         id: &'a str,

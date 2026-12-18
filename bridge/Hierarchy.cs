@@ -48,9 +48,23 @@ namespace TotosModLoader.LiveEditor
 
         // --- The tree ---
 
+        /// <summary>
+        /// The tree's groups: "Interface" first (every top-level canvas, whatever scene it's
+        /// in, so the menus and HUD are there without digging through the world), then each
+        /// loaded scene, then the objects kept between scenes.
+        /// </summary>
         public static List<object> Scenes()
         {
-            var list = new List<object>();
+            var list = new List<object>
+            {
+                new Dictionary<string, object>
+                {
+                    ["name"] = "Interface",
+                    ["active"] = false,
+                    ["interface"] = true,
+                    ["roots"] = Canvases().Cast<object>().ToList(),
+                },
+            };
             var active = SceneManager.GetActiveScene();
             for (int i = 0; i < SceneManager.sceneCount; i++)
             {
@@ -93,7 +107,63 @@ namespace TotosModLoader.LiveEditor
             ["kids"] = go.transform.childCount,
             ["icon"] = Icon(go),
             ["made"] = Builder.IsMade(go),
+            // How a Godot project would have it: its type, parts as child nodes, scripts.
+            ["godot"] = GodotNodes.Json(go),
         };
+
+        /// <summary>
+        /// Every top-level canvas (hidden ones too), as tree nodes with their scene and path:
+        /// the ones drawn on top first (screen overlays, then camera canvases, then canvases
+        /// in the world; higher sorting order first).
+        /// </summary>
+        private static IEnumerable<Dictionary<string, object>> Canvases()
+        {
+            var host = Runner.Instance.transform;
+            return Object.FindObjectsByType<Canvas>(FindObjectsInactive.Include, FindObjectsSortMode.InstanceID)
+                .Where(c => c != null && c.gameObject.scene.IsValid()
+                    && (c.gameObject.hideFlags & HideFlags.HideInHierarchy) == 0
+                    && !c.transform.IsChildOf(host)
+                    && TopCanvas(c.gameObject) == c)
+                .Select(c => (Canvas: c, Path: PathOf(c.gameObject)))
+                .OrderBy(c => Layer(c.Canvas))
+                .ThenByDescending(c => c.Canvas.sortingOrder)
+                .ThenBy(c => c.Path, StringComparer.OrdinalIgnoreCase)
+                .Take(500)
+                .Select(c =>
+                {
+                    var node = Node(c.Canvas.gameObject);
+                    node["scene"] = SceneOf(c.Canvas.gameObject);
+                    node["path"] = c.Path;
+                    return node;
+                });
+        }
+
+        private static int Layer(Canvas canvas)
+        {
+            switch (canvas.renderMode)
+            {
+                case RenderMode.ScreenSpaceOverlay:
+                    return 0;
+                case RenderMode.ScreenSpaceCamera:
+                    return 1;
+                default:
+                    return 2;
+            }
+        }
+
+        /// <summary>The outermost canvas an object is on (itself included), or null if it isn't interface.</summary>
+        public static Canvas TopCanvas(GameObject go)
+        {
+            Canvas top = null;
+            for (var t = go.transform; t != null; t = t.parent)
+            {
+                if (t.TryGetComponent<Canvas>(out var canvas))
+                {
+                    top = canvas;
+                }
+            }
+            return top;
+        }
 
         /// <summary>Objects kept between scenes (the HUD, cameras, managers), minus our own.</summary>
         public static IEnumerable<GameObject> PersistentRoots()
@@ -121,7 +191,7 @@ namespace TotosModLoader.LiveEditor
             }
         }
 
-        private static string Icon(GameObject go)
+        public static string Icon(GameObject go)
         {
             string best = go.transform is RectTransform ? "ui" : "object";
             int rank = 0;
@@ -176,6 +246,7 @@ namespace TotosModLoader.LiveEditor
                         ["scene"] = SceneOf(t.gameObject),
                         ["path"] = PathOf(t.gameObject),
                         ["visible"] = t.gameObject.activeInHierarchy,
+                        ["type"] = GodotNodes.TypeOf(t.gameObject),
                     });
                 }
                 for (int i = t.childCount - 1; i >= 0; i--)

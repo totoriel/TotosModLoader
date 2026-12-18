@@ -1,10 +1,9 @@
-//! Mod projects, made from the community's official Silksong template
-//! (`dotnet new silksongplugin` from the Silksong.Modding.Templates package).
-//! They live in Documents\Silksong Mods\<name>, where modders can find their code.
-//!
-//! Building uses the template's own build: it compiles the mod, copies it into
-//! the project's "(dev)" profile and packs the Thunderstore zip into
-//! thunderstore/dist.
+//! Mod projects. They live in Documents\Silksong Mods\<name>, where modders can
+//! find their code. C# projects come from the community's official Silksong
+//! template (`dotnet new silksongplugin` from the Silksong.Modding.Templates
+//! package) and build with its own build, which packs the Thunderstore zip into
+//! thunderstore/dist. Lua and Python projects (scripts.rs) have nothing to compile:
+//! building checks their scripts and packs the same kind of zip.
 
 use std::{
     cmp::Reverse,
@@ -24,7 +23,8 @@ use tauri::{AppHandle, Manager};
 
 use crate::{
     dotnet::{self, Sdk},
-    markdown,
+    markdown, rust,
+    scripts::Language,
 };
 
 const TEMPLATE_PACKAGE: &str = "Silksong.Modding.Templates";
@@ -42,6 +42,10 @@ const HIDDEN_DIRS: &[&str] = &[
     ".vscode",
     "node_modules",
     "nuget",
+    // A Rust mod's build output, its copy of the toto crate, and Cargo's settings.
+    "target",
+    ".toto",
+    ".cargo",
 ];
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024;
 
@@ -59,7 +63,21 @@ pub struct ProjectInfo {
     pub website_url: String,
     /// The profile the mod is tested in.
     pub dev_profile: String,
+    /// "csharp", "lua" or "python".
+    pub kind: &'static str,
     modified: u64,
+}
+
+impl ProjectInfo {
+    /// The language of a mod that isn't C# (Lua, Python, Rust); None for C#.
+    pub fn script(&self) -> Option<Language> {
+        Language::from_kind(self.kind)
+    }
+
+    /// The folder the mod gets in a profile's BepInEx/plugins (as "Team-Name").
+    pub fn installed_as(&self) -> String {
+        format!("{}-{}", self.team, self.name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,8 +85,15 @@ pub struct NewProject {
     name: String,
     author: String,
     description: String,
-    /// "harmony" or "monodetour".
+    /// "harmony" or "monodetour" (C# only).
     hook_style: String,
+    /// "csharp", "lua" or "python".
+    #[serde(default = "csharp")]
+    language: String,
+}
+
+fn csharp() -> String {
+    "csharp".to_owned()
 }
 
 #[derive(Serialize)]
@@ -108,6 +133,23 @@ pub struct BuildResult {
     seconds: f64,
 }
 
+impl Problem {
+    pub fn is_error(&self) -> bool {
+        self.severity == "error"
+    }
+
+    fn error(file: Option<String>, line: u32, col: u32, code: &str, message: String) -> Self {
+        Self {
+            file,
+            line,
+            col,
+            severity: "error".to_owned(),
+            code: code.to_owned(),
+            message,
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct ThunderstoreToml {
     #[serde(default)]
@@ -118,6 +160,11 @@ struct ThunderstoreToml {
 struct TomlPackage {
     #[serde(default)]
     namespace: String,
+    /// Script projects only: a C# project's name and version are in Directory.Build.props.
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "versionNumber")]
+    version_number: String,
     #[serde(default)]
     description: String,
     #[serde(default, rename = "websiteUrl")]
@@ -170,7 +217,12 @@ pub fn list(app: &AppHandle) -> Result<Vec<ProjectInfo>, String> {
 
 pub fn info(dir: &Path) -> Result<ProjectInfo, String> {
     let toml_path = dir.join("thunderstore").join("thunderstore.toml");
-    if !toml_path.is_file() || csproj(dir).is_none() {
+    let script = if csproj(dir).is_none() {
+        Language::detect(dir)
+    } else {
+        None
+    };
+    if !toml_path.is_file() || (csproj(dir).is_none() && script.is_none()) {
         return Err("Not a mod project.".to_owned());
     }
     let id = dir
@@ -178,10 +230,22 @@ pub fn info(dir: &Path) -> Result<ProjectInfo, String> {
         .and_then(|n| n.to_str())
         .ok_or("Unreadable folder name.")?
         .to_owned();
-    let props = fs::read_to_string(dir.join("Directory.Build.props")).unwrap_or_default();
-    let name = xml_value(&props, "AssemblyTitle").unwrap_or_else(|| id.clone());
-    let version = xml_value(&props, "Version").unwrap_or_else(|| "0.1.0".to_owned());
     let manifest = read_toml(dir);
+    let (name, version) = if script.is_some() {
+        let name = Some(manifest.package.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| id.clone());
+        let version = Some(manifest.package.version_number.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "0.1.0".to_owned());
+        (name, version)
+    } else {
+        let props = fs::read_to_string(dir.join("Directory.Build.props")).unwrap_or_default();
+        (
+            xml_value(&props, "AssemblyTitle").unwrap_or_else(|| id.clone()),
+            xml_value(&props, "Version").unwrap_or_else(|| "0.1.0".to_owned()),
+        )
+    };
     let modified = fs::metadata(dir)
         .and_then(|m| m.modified())
         .ok()
@@ -196,6 +260,7 @@ pub fn info(dir: &Path) -> Result<ProjectInfo, String> {
         team: manifest.package.namespace,
         description: manifest.package.description,
         website_url: manifest.package.website_url,
+        kind: script.map_or("csharp", Language::kind),
         modified,
     })
 }
@@ -203,7 +268,8 @@ pub fn info(dir: &Path) -> Result<ProjectInfo, String> {
 fn read_toml(dir: &Path) -> ThunderstoreToml {
     fs::read_to_string(dir.join("thunderstore").join("thunderstore.toml"))
         .ok()
-        .and_then(|text| toml::from_str(&text).ok())
+        // Some tools write a byte-order mark, which the TOML reader rejects.
+        .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default()
 }
 
@@ -233,6 +299,11 @@ impl NewProject {
         &self.name
     }
 
+    /// The language of a mod that isn't C# (Lua, Python, Rust); None for C#.
+    pub fn script(&self) -> Option<Language> {
+        Language::from_kind(&self.language)
+    }
+
     /// Checks the wizard's answers before anything gets created.
     pub fn validate(&self, app: &AppHandle) -> Result<(), String> {
         if !is_identifier(&self.name, 32)
@@ -251,7 +322,11 @@ impl NewProject {
                 "Descriptions can be up to 250 characters (Thunderstore's limit).".to_owned(),
             );
         }
-        if !matches!(self.hook_style.as_str(), "harmony" | "monodetour") {
+        if self.language != "csharp" && self.script().is_none() {
+            return Err("Unknown language.".to_owned());
+        }
+        if self.script().is_none() && !matches!(self.hook_style.as_str(), "harmony" | "monodetour")
+        {
             return Err("Unknown hook style.".to_owned());
         }
         if root(app)?.join(&self.name).exists() {
@@ -259,6 +334,25 @@ impl NewProject {
         }
         Ok(())
     }
+}
+
+/// Makes a new script project (Lua, Python): a starter script and the Thunderstore files.
+pub fn create_script(
+    app: &AppHandle,
+    request: NewProject,
+    language: Language,
+) -> Result<ProjectInfo, String> {
+    request.validate(app)?;
+    let root = root(app)?;
+    fs::create_dir_all(&root)
+        .map_err(|e| format!("Couldn't create Documents › Silksong Mods: {e}"))?;
+    let dir = root.join(&request.name);
+    let description = request.description.trim().replace(['\r', '\n'], " ");
+    if let Err(e) = language.create(&dir, &request.name, &request.author, &description) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    info(&dir)
 }
 
 /// Makes a new project from the template. `dev_profile_dir` is where builds get copied.
@@ -275,6 +369,7 @@ pub fn create(
         author,
         description,
         hook_style,
+        ..
     } = request;
     let description = description.trim().replace(['\r', '\n'], " ");
     let root = root(app)?;
@@ -416,6 +511,9 @@ pub fn language(path: &str) -> &'static str {
         "json" => "json",
         "md" => "markdown",
         "toml" => "toml",
+        "lua" => "lua",
+        "py" => "python",
+        "rs" => "rust",
         "cfg" | "ini" => "ini",
         _ => "text",
     }
@@ -477,6 +575,21 @@ pub fn new_file(dir: &Path, relative: &str, namespace: &str) -> Result<String, S
         .unwrap_or("NewClass");
     let text = if language(&relative) == "csharp" && is_identifier(stem, 128) {
         format!("namespace {namespace};\n\npublic class {stem}\n{{\n}}\n")
+    } else if language(&relative) == "lua" {
+        let module = relative.trim_end_matches(".lua");
+        format!(
+            "-- Use it from main.lua: local {stem} = require(\"{module}\")\nlocal {stem} = {{}}\n\nreturn {stem}\n",
+            stem = if is_identifier(stem, 128) { stem } else { "M" }
+        )
+    } else if language(&relative) == "python" {
+        let module = relative.trim_end_matches(".py").replace('/', ".");
+        format!(
+            "# Use it from main.py: import {module}\n\n\ndef hello():\n    log(\"Hello from {module}!\")\n"
+        )
+    } else if language(&relative) == "rust" && is_identifier(stem, 128) {
+        format!(
+            "//! Use it from src/lib.rs: `mod {stem};` (for src/{stem}.rs), then `{stem}::hello();`.\n\nuse toto::*;\n\npub fn hello() {{\n    log!(\"Hello from {stem}!\");\n}}\n"
+        )
     } else {
         String::new()
     };
@@ -592,6 +705,125 @@ pub fn build(app: &AppHandle, sdk: &Sdk, dir: &Path, on_line: &dyn Fn(String)) -
         },
         seconds: started.elapsed().as_secs_f64(),
     }
+}
+
+/// "Builds" a script mod (Lua, Python): checks every script, then packs the Thunderstore zip.
+pub fn build_script(dir: &Path, language: Language, on_line: &dyn Fn(String)) -> BuildResult {
+    let started = Instant::now();
+    let scripts: Vec<String> = files(dir)
+        .into_iter()
+        .filter(|f| !f.is_dir && f.path.ends_with(language.extension()))
+        .map(|f| f.path)
+        .collect();
+    on_line(format!(
+        "Checking {} {} file{}…",
+        scripts.len(),
+        language.name(),
+        if scripts.len() == 1 { "" } else { "s" }
+    ));
+    let mut problems = Vec::new();
+    for script in &scripts {
+        let text = fs::read_to_string(dir.join(script)).unwrap_or_default();
+        for error in language.check(&text) {
+            on_line(format!(
+                "{script}({},{}): error: {}",
+                error.line, error.col, error.message
+            ));
+            problems.push(Problem::error(
+                Some(script.clone()),
+                error.line,
+                error.col,
+                language.name(),
+                error.message,
+            ));
+        }
+    }
+    let package = if problems.is_empty() {
+        on_line("Packing the mod for Thunderstore…".to_owned());
+        match language.pack(dir, on_line) {
+            Ok(zip) => {
+                on_line(format!("Done: {}", zip.display()));
+                Some(zip.to_string_lossy().into_owned())
+            }
+            Err(e) => {
+                on_line(e.clone());
+                problems.push(Problem::error(None, 0, 0, "Package", e));
+                None
+            }
+        }
+    } else {
+        on_line("Fix the errors above, then build again.".to_owned());
+        None
+    };
+    BuildResult {
+        success: package.is_some(),
+        problems,
+        package,
+        seconds: started.elapsed().as_secs_f64(),
+    }
+}
+
+/// Builds a Rust mod with Cargo, then packs the Thunderstore zip.
+pub fn build_rust(
+    toolchain: &rust::Toolchain,
+    dir: &Path,
+    on_line: &dyn Fn(String),
+) -> BuildResult {
+    let started = Instant::now();
+    on_line("Building with Cargo (for WebAssembly)…".to_owned());
+    let built = match rust::build(toolchain, dir, on_line) {
+        Ok(built) => built,
+        Err(e) => {
+            on_line(e.clone());
+            return BuildResult {
+                success: false,
+                problems: vec![Problem::error(None, 0, 0, "Cargo", e)],
+                package: None,
+                seconds: started.elapsed().as_secs_f64(),
+            };
+        }
+    };
+    let mut problems = cargo_problems(built.problems);
+    let package = match built.wasm.filter(|_| built.success) {
+        Some(wasm) => {
+            on_line("Packing the mod for Thunderstore…".to_owned());
+            match rust::pack(dir, &wasm, on_line) {
+                Ok(zip) => {
+                    on_line(format!("Done: {}", zip.display()));
+                    Some(zip.to_string_lossy().into_owned())
+                }
+                Err(e) => {
+                    on_line(e.clone());
+                    problems.push(Problem::error(None, 0, 0, "Package", e));
+                    None
+                }
+            }
+        }
+        None => {
+            on_line("Fix the errors above, then build again.".to_owned());
+            None
+        }
+    };
+    BuildResult {
+        success: package.is_some(),
+        problems,
+        package,
+        seconds: started.elapsed().as_secs_f64(),
+    }
+}
+
+/// Cargo's problems, as the Problems panel lists them.
+pub fn cargo_problems(list: Vec<rust::CargoProblem>) -> Vec<Problem> {
+    list.into_iter()
+        .map(|p| Problem {
+            file: p.file,
+            line: p.line,
+            col: p.col,
+            severity: p.severity.to_owned(),
+            code: p.code,
+            message: p.message,
+        })
+        .collect()
 }
 
 /// The newest Thunderstore zip in thunderstore/dist.
@@ -714,8 +946,12 @@ pub fn check(
         add(
             "error",
             "Name",
-            "Use only letters, numbers and _ (set AssemblyTitle in Directory.Build.props)."
-                .to_owned(),
+            if project.script().is_some() {
+                "Use only letters, numbers and _ (set name in thunderstore/thunderstore.toml)."
+            } else {
+                "Use only letters, numbers and _ (set AssemblyTitle in Directory.Build.props)."
+            }
+            .to_owned(),
         );
     }
 
@@ -729,8 +965,13 @@ pub fn check(
             "ok",
             "Version",
             format!(
-                "{} (change it in Directory.Build.props for each release).",
-                project.version
+                "{} (change it in {} for each release).",
+                project.version,
+                if project.script().is_some() {
+                    "thunderstore/thunderstore.toml"
+                } else {
+                    "Directory.Build.props"
+                }
             ),
         );
     } else {
@@ -810,7 +1051,14 @@ pub fn check(
                         .iter()
                         .map(|b| format!("{b:02x}"))
                         .collect();
-                    if hash == DEFAULT_ICON_SHA256 {
+                    let placeholder = Language::ALL.iter().any(|language| {
+                        let theirs: String = Sha256::digest(language.placeholder_icon())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        hash == theirs
+                    });
+                    if hash == DEFAULT_ICON_SHA256 || placeholder {
                         add("warning", "Icon", "Still the template's placeholder. Make one for your mod (256×256 PNG).".to_owned());
                     } else {
                         add("ok", "Icon", "256×256 PNG.".to_owned());

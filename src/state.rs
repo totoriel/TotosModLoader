@@ -7,7 +7,8 @@ use std::{future::Future, time::Duration};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::ipc::{
-    self, CodeStatus, InstalledMod, LiveDiagnostics, ProfilesView, Progress, SetupProgress,
+    self, CodeStatus, InstalledMod, LiveDiagnostics, ProfilesView, Progress, RustBuilt,
+    RustSetupLine, SetupProgress,
 };
 
 #[derive(Clone, PartialEq)]
@@ -45,6 +46,10 @@ pub struct AppState {
     pub code_status: RwSignal<Option<CodeStatus>>,
     /// The latest errors-as-you-type for one file.
     pub code_problems: RwSignal<Option<LiveDiagnostics>>,
+    /// The last build of a Rust mod after a save ("rust-built").
+    pub rust_built: RwSignal<Option<RustBuilt>>,
+    /// What rustup said last while it sets Rust up ("rust-setup").
+    pub rust_setup: RwSignal<Option<String>>,
     /// The latest news from the game's live editor ("scenes" changed, or "closed"),
     /// with a counter so the same news twice still counts.
     pub live_event: RwSignal<(u32, String)>,
@@ -53,6 +58,8 @@ pub struct AppState {
     dialog_action: StoredValue<Option<Box<dyn FnOnce()>>, LocalStorage>,
     /// Mod pages opened on top of the current page, newest last. Back closes the newest.
     open_pages: RwSignal<Vec<OpenPage>>,
+    /// A mod is open in its workspace, which then takes the whole window.
+    pub editing: RwSignal<bool>,
 }
 
 /// A yes/no question shown in the middle of the window.
@@ -81,10 +88,13 @@ impl AppState {
             setup_progress: RwSignal::new(None),
             code_status: RwSignal::new(None),
             code_problems: RwSignal::new(None),
+            rust_built: RwSignal::new(None),
+            rust_setup: RwSignal::new(None),
             live_event: RwSignal::new((0, String::new())),
             dialog: RwSignal::new(None),
             dialog_action: StoredValue::new_local(None),
             open_pages: RwSignal::new(Vec::new()),
+            editing: RwSignal::new(false),
         };
         provide_context(state);
         ipc::on_install_progress(move |p| state.progress.set(Some(p)));
@@ -104,6 +114,12 @@ impl AppState {
         });
         ipc::listen("code-diagnostics", move |d: LiveDiagnostics| {
             state.code_problems.set(Some(d))
+        });
+        ipc::listen("rust-built", move |b: RustBuilt| {
+            state.rust_built.set(Some(b))
+        });
+        ipc::listen("rust-setup", move |l: RustSetupLine| {
+            state.rust_setup.set(Some(l.line))
         });
         ipc::listen("live-event", move |event: String| {
             state.live_event.update(|(n, last)| {

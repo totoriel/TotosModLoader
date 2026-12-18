@@ -22,6 +22,7 @@ extern "C" {
         on_save: &Function,
         complete: &JsValue,
         details: &JsValue,
+        on_breakpoints: &JsValue,
     ) -> Result<CodeWorkspace, JsValue>;
     #[wasm_bindgen(method)]
     fn open(this: &CodeWorkspace, key: &str, text: &str, language: &str);
@@ -33,6 +34,10 @@ extern "C" {
     fn set_problems(this: &CodeWorkspace, problems: &JsValue);
     #[wasm_bindgen(method, js_name = goTo)]
     fn go_to(this: &CodeWorkspace, line: u32, col: u32);
+    #[wasm_bindgen(method, js_name = setBreakpoints)]
+    fn set_breakpoints(this: &CodeWorkspace, key: &str, lines: &JsValue);
+    #[wasm_bindgen(method, js_name = showPaused)]
+    fn show_paused(this: &CodeWorkspace, key: &str, line: JsValue);
     #[wasm_bindgen(method)]
     fn destroy(this: &CodeWorkspace);
 }
@@ -40,6 +45,7 @@ extern "C" {
 type Callbacks = (Closure<dyn FnMut(String)>, Closure<dyn FnMut(String)>);
 type CompleteFn = Closure<dyn FnMut(String, String, u32, u32, bool) -> js_sys::Promise>;
 type DetailsFn = Closure<dyn FnMut(String, String) -> js_sys::Promise>;
+type BreakpointsFn = Closure<dyn FnMut(String, JsValue)>;
 
 /// A handle to one editor. Copy, so event handlers can use it freely.
 #[derive(Clone, Copy)]
@@ -50,6 +56,8 @@ pub struct Editor {
     suggestions: StoredValue<Option<(CompleteFn, DetailsFn)>, LocalStorage>,
     /// A file opened before the editor was on screen: (key, text, language).
     pending: StoredValue<Option<(String, String, String)>, LocalStorage>,
+    /// Told when a Lua file's breakpoints change.
+    breakpoints: StoredValue<Option<BreakpointsFn>, LocalStorage>,
 }
 
 impl Editor {
@@ -66,7 +74,23 @@ impl Editor {
             ))),
             suggestions: StoredValue::new_local(None),
             pending: StoredValue::new_local(None),
+            breakpoints: StoredValue::new_local(None),
         }
+    }
+
+    /// `on_breakpoints(key, lines)` runs when a Lua file's breakpoints change (lines from 1).
+    pub fn with_breakpoints(
+        self,
+        mut on_breakpoints: impl FnMut(String, Vec<u32>) + 'static,
+    ) -> Self {
+        let callback: BreakpointsFn = Closure::new(move |key: String, lines: JsValue| {
+            on_breakpoints(
+                key,
+                serde_wasm_bindgen::from_value(lines).unwrap_or_default(),
+            );
+        });
+        self.breakpoints.set_value(Some(callback));
+        self
     }
 
     /// Adds code suggestions. `complete(file, text, line, column, invoked)` returns
@@ -112,12 +136,16 @@ impl Editor {
                     Some((c, d)) => (c.as_ref().clone(), d.as_ref().clone()),
                     None => (JsValue::NULL, JsValue::NULL),
                 };
+                let on_breakpoints = self
+                    .breakpoints
+                    .with_value(|b| b.as_ref().map_or(JsValue::NULL, |b| b.as_ref().clone()));
                 create_workspace(
                     parent,
                     change.as_ref().unchecked_ref(),
                     save.as_ref().unchecked_ref(),
                     &complete,
                     &details,
+                    &on_breakpoints,
                 )
             })
         });
@@ -190,6 +218,27 @@ impl Editor {
         self.view.with_value(|v| {
             if let Some(v) = v {
                 v.go_to(line, col);
+            }
+        });
+    }
+
+    /// Sets an open Lua file's breakpoints (lines from 1).
+    pub fn set_breakpoints(&self, key: &str, lines: &[u32]) {
+        let Ok(value) = serde_wasm_bindgen::to_value(lines) else {
+            return;
+        };
+        self.view.with_value(|v| {
+            if let Some(v) = v {
+                v.set_breakpoints(key, &value);
+            }
+        });
+    }
+
+    /// Marks the line the game is paused at in a file; None takes the mark away.
+    pub fn show_paused(&self, key: &str, line: Option<u32>) {
+        self.view.with_value(|v| {
+            if let Some(v) = v {
+                v.show_paused(key, line.map_or(JsValue::NULL, JsValue::from));
             }
         });
     }

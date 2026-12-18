@@ -106,7 +106,7 @@ namespace TotosModLoader.LiveEditor
     /// <summary>
     /// One launcher connection. Messages both ways are a 4-byte little-endian length, then
     /// one byte saying what follows: 1 = UTF-8 JSON, 2 = a picture of the game
-    /// (request id, header length, JSON header, JPEG).
+    /// (request id, header length, JSON header, JPEG; id 0 for a streamed picture).
     /// </summary>
     internal sealed class Client
     {
@@ -129,6 +129,9 @@ namespace TotosModLoader.LiveEditor
             tcp.NoDelay = true;
             stream = tcp.GetStream();
         }
+
+        /// <summary>Whether the launcher went (or was replaced by another).</summary>
+        public bool Closed => Volatile.Read(ref closed) == 1;
 
         public void Start()
         {
@@ -237,6 +240,13 @@ namespace TotosModLoader.LiveEditor
                         }
                         greeted = true;
                         log.LogInfo("The launcher's live editor connected.");
+                    }
+                    if (request.Cmd.StartsWith("lua-debug", StringComparison.Ordinal))
+                    {
+                        // The Lua debugger answers from here: while a script is paused, the
+                        // game's main thread (which runs the other commands) is waiting on it.
+                        Commands.Debugger(request);
+                        continue;
                     }
                     server.Requests.Enqueue(request);
                 }

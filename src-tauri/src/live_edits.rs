@@ -1,22 +1,28 @@
 //! Changes made in the live editor, kept with a mod project so they become part of
 //! the mod. They're stored in `LiveEdits/edits.json`, and every time the list
-//! changes it's also written out as `LiveEdits/LiveEdits.cs`: a small extra plugin
-//! in the mod's DLL that makes the same changes whenever their objects appear in
-//! the game. The code is plain Unity C#, so it also shows new modders how each
-//! change is done in code.
+//! changes it's also written out as code that makes the same changes whenever their
+//! objects appear in the game: `LiveEdits/LiveEdits.cs` (a small extra plugin in a C#
+//! mod's DLL, in plain Unity C#), `LiveEdits/live_edits.lua` for a Lua mod or
+//! `LiveEdits/live_edits.py` for a Python mod (their runtime runs it after the mod's main
+//! script), or `LiveEdits/live_edits.rs` for a Rust mod (compiled in by `toto::entry!`,
+//! which runs it after `main`). Either way it also shows new modders how each change is
+//! done in code.
 
-use std::{
-    fmt::Write as _,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fmt::Write as _, fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::scripts::Language;
+
 const FOLDER: &str = "LiveEdits";
 const DATA_FILE: &str = "edits.json";
 const CODE_FILE: &str = "LiveEdits.cs";
+const LUA_FILE: &str = "live_edits.lua";
+const PYTHON_FILE: &str = "live_edits.py";
+const RUST_FILE: &str = "live_edits.rs";
+/// A Rust mod always has this file: `toto::entry!` compiles it in.
+pub const RUST_FILE_PATH: &str = "LiveEdits/live_edits.rs";
 
 /// Where an object is: its scene ("DontDestroyOnLoad" for ones kept between scenes)
 /// and its path from the scene's root ("Hud Canvas/Health"; "#n" picks the n-th of
@@ -189,6 +195,8 @@ pub struct ModInfo {
     pub version: String,
     /// The mod's plugin id; the live edits plugin gets this plus ".liveedits".
     pub guid: String,
+    /// A script mod: the changes are written in its language.
+    pub script: Option<Language>,
 }
 
 pub fn load(project: &Path) -> Vec<Edit> {
@@ -219,9 +227,10 @@ fn store(project: &Path, info: &ModInfo, edits: &[Edit]) -> Result<EditsView, St
 pub fn view(project: &Path) -> EditsView {
     EditsView {
         edits: load(project),
-        code: code_path(project)
-            .is_file()
-            .then(|| format!("{FOLDER}/{CODE_FILE}")),
+        code: [CODE_FILE, LUA_FILE, PYTHON_FILE, RUST_FILE]
+            .into_iter()
+            .find(|file| project.join(FOLDER).join(file).is_file())
+            .map(|file| format!("{FOLDER}/{file}")),
     }
 }
 
@@ -383,20 +392,27 @@ pub fn set_keep(
 /// Writes LiveEdits.cs, or removes it when there are no changes (a plugin that
 /// does nothing would only slow the game's start). Returns its path in the project.
 fn write_code(project: &Path, info: &ModInfo, edits: &[Edit]) -> Result<Option<String>, String> {
-    let path = code_path(project);
-    if edits.is_empty() {
+    let file = match info.script {
+        Some(Language::Lua) => LUA_FILE,
+        Some(Language::Python) => PYTHON_FILE,
+        Some(Language::Rust) => RUST_FILE,
+        None => CODE_FILE,
+    };
+    let path = project.join(FOLDER).join(file);
+    if edits.is_empty() && info.script != Some(Language::Rust) {
         let _ = fs::remove_file(&path);
         return Ok(None);
     }
-    let code = generate(edits, info);
+    let code = match info.script {
+        Some(Language::Lua) => generate_lua(edits),
+        Some(Language::Python) => generate_python(edits),
+        Some(Language::Rust) => generate_rust(edits),
+        None => generate(edits, info),
+    };
     if fs::read_to_string(&path).ok().as_deref() != Some(code.as_str()) {
-        fs::write(&path, code).map_err(|e| format!("Couldn't write {CODE_FILE}: {e}"))?;
+        fs::write(&path, code).map_err(|e| format!("Couldn't write {file}: {e}"))?;
     }
-    Ok(Some(format!("{FOLDER}/{CODE_FILE}")))
-}
-
-fn code_path(project: &Path) -> PathBuf {
-    project.join(FOLDER).join(CODE_FILE)
+    Ok(Some(format!("{FOLDER}/{file}")))
 }
 
 // --- The C# ---
@@ -1130,8 +1146,639 @@ const HELPERS: &str = r##"
     }
 "##;
 
+// --- The Lua ---
+
+const LUA_HEADER: &str =
+    "-- Written by the live editor in Toto's Mod Loader, from LiveEdits/edits.json.
+-- Make changes in the live editor: it replaces this file when you record more.
+-- Your own code goes in main.lua; the game runs this file after it.
+";
+
+/// The changes as Lua for the runtime (lua/README.md has its functions).
+pub fn generate_lua(edits: &[Edit]) -> String {
+    let mut out = LUA_HEADER.to_owned();
+    for block in blocks(edits.iter().filter(|e| !e.keeps())) {
+        write_lua_block(&mut out, &block, "when");
+    }
+    let kept: Vec<&Edit> = edits.iter().filter(|e| e.keeps()).collect();
+    if !kept.is_empty() {
+        out.push_str("\n-- Set again every frame, because the game keeps changing them back.\n");
+        for block in blocks(kept.into_iter()) {
+            write_lua_block(&mut out, &block, "every");
+        }
+    }
+    out
+}
+
+fn write_lua_block(out: &mut String, block: &Block, helper: &str) {
+    out.push('\n');
+    if let [
+        Edit::Create {
+            parent,
+            element,
+            name,
+            ..
+        },
+    ] = block.edits.as_slice()
+    {
+        let _ = writeln!(out, "-- New {element}: {name}");
+        match parent {
+            Some(parent) => {
+                let _ = writeln!(
+                    out,
+                    "when({}, {}, function(parent)\n    make({}, parent, {})\nend)",
+                    lua_string(&parent.scene),
+                    lua_string(&parent.path),
+                    lua_string(element),
+                    lua_string(name)
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "make({}, nil, {})",
+                    lua_string(element),
+                    lua_string(name)
+                );
+            }
+        }
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "-- {} ({})",
+        block.target.label().replace("\\/", "/"),
+        block.target.scene
+    );
+    let _ = writeln!(
+        out,
+        "{helper}({}, {}, function(go)",
+        lua_string(&block.target.scene),
+        lua_string(&block.target.path)
+    );
+    for edit in &block.edits {
+        let _ = writeln!(out, "    {}", lua_statement(edit));
+    }
+    let _ = writeln!(out, "end)");
+}
+
+fn lua_component(component: &str, index: u32) -> String {
+    if index == 0 {
+        format!("component(go, {})", lua_string(component))
+    } else {
+        format!("component(go, {}, {})", lua_string(component), index + 1)
+    }
+}
+
+fn lua_statement(edit: &Edit) -> String {
+    match edit {
+        Edit::Active { active, .. } => format!("go:SetActive({active})"),
+        Edit::Enable {
+            component,
+            index,
+            enabled,
+            ..
+        } => format!(
+            "set({}, \"enabled\", {enabled})",
+            lua_component(component, *index)
+        ),
+        Edit::Set {
+            component,
+            index,
+            member,
+            value_kind,
+            value_type,
+            value,
+            ..
+        } => {
+            let c = lua_component(component, *index);
+            let m = lua_string(member);
+            let v = lua_literal(value_kind, value_type, value);
+            if value_kind == "asset" && !value.is_null() {
+                // Keep the current one if the game hasn't loaded the asset yet.
+                format!("set({c}, {m}, {v} or get({c}, {m}))")
+            } else {
+                format!("set({c}, {m}, {v})")
+            }
+        }
+        Edit::Create { .. } => String::new(),
+    }
+}
+
+/// A Lua expression for a value from the inspector; the runtime's set() turns it
+/// into the member's type (a string into an enum value, a Color into a Color32…).
+fn lua_literal(kind: &str, ty: &str, value: &Value) -> String {
+    let numbers = |n: usize, whole: bool| {
+        let mut list: Vec<f64> = value
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        list.resize(n, 0.0);
+        list.iter()
+            .map(|x| {
+                if whole {
+                    format!("{}", x.round() as i64)
+                } else {
+                    lua_number(*x)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match kind {
+        "bool" => value.as_bool().unwrap_or(false).to_string(),
+        "int" => format!("{}", value.as_f64().unwrap_or(0.0).round() as i64),
+        "float" => lua_number(value.as_f64().unwrap_or(0.0)),
+        "string" | "enum" => lua_string(value.as_str().unwrap_or_default()),
+        "vector2" => format!("vec2({})", numbers(2, false)),
+        "vector3" => format!("vec3({})", numbers(3, false)),
+        "vector4" => format!("vec4({})", numbers(4, false)),
+        "vector2i" => format!("vec2({})", numbers(2, true)),
+        "vector3i" => format!("vec3({})", numbers(3, true)),
+        "rect" => format!("rect({})", numbers(4, false)),
+        "rotation" => format!("rotation({})", numbers(3, false)),
+        "color" => format!("color({})", numbers(4, false)),
+        "asset" => match value.get("name").and_then(Value::as_str).or(value.as_str()) {
+            Some(name) => format!("asset({}, {})", lua_string(ty), lua_string(name)),
+            None => "nil".to_owned(),
+        },
+        _ => "nil".to_owned(),
+    }
+}
+
+/// At float precision, like the C# (Unity's values are floats): 327.70115375959796 → 327.70114.
+fn lua_number(x: f64) -> String {
+    if x.is_nan() {
+        "0/0".to_owned()
+    } else if x.is_infinite() {
+        if x > 0.0 { "math.huge" } else { "-math.huge" }.to_owned()
+    } else {
+        let value = x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+        let text = value.to_string();
+        if text == "-0" { "0".to_owned() } else { text }
+    }
+}
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\{:03}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// --- The Python ---
+
+const PYTHON_HEADER: &str =
+    "# Written by the live editor in Toto's Mod Loader, from LiveEdits/edits.json.
+# Make changes in the live editor: it replaces this file when you record more.
+# Your own code goes in main.py; the game runs this file after it.
+";
+
+/// The changes as Python for the runtime (python/README.md has its functions).
+pub fn generate_python(edits: &[Edit]) -> String {
+    let mut out = PYTHON_HEADER.to_owned();
+    for block in blocks(edits.iter().filter(|e| !e.keeps())) {
+        write_python_block(&mut out, &block, "when");
+    }
+    let kept: Vec<&Edit> = edits.iter().filter(|e| e.keeps()).collect();
+    if !kept.is_empty() {
+        out.push_str("\n\n# Set again every frame, because the game keeps changing them back.\n");
+        for block in blocks(kept.into_iter()) {
+            write_python_block(&mut out, &block, "every");
+        }
+    }
+    out
+}
+
+fn write_python_block(out: &mut String, block: &Block, helper: &str) {
+    out.push_str("\n\n");
+    if let [
+        Edit::Create {
+            parent,
+            element,
+            name,
+            ..
+        },
+    ] = block.edits.as_slice()
+    {
+        let _ = writeln!(out, "# New {element}: {name}");
+        match parent {
+            Some(parent) => {
+                let _ = writeln!(
+                    out,
+                    "@when({}, {})\ndef _(parent):\n    make({}, parent, {})",
+                    python_string(&parent.scene),
+                    python_string(&parent.path),
+                    python_string(element),
+                    python_string(name)
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "make({}, None, {})",
+                    python_string(element),
+                    python_string(name)
+                );
+            }
+        }
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "# {} ({})",
+        block.target.label().replace("\\/", "/"),
+        block.target.scene
+    );
+    let _ = writeln!(
+        out,
+        "@{helper}({}, {})\ndef _(go):",
+        python_string(&block.target.scene),
+        python_string(&block.target.path)
+    );
+    for edit in &block.edits {
+        let _ = writeln!(out, "    {}", python_statement(edit));
+    }
+}
+
+fn python_component(component: &str, index: u32) -> String {
+    if index == 0 {
+        format!("component(go, {})", python_string(component))
+    } else {
+        format!("component(go, {}, {index})", python_string(component))
+    }
+}
+
+fn python_statement(edit: &Edit) -> String {
+    match edit {
+        Edit::Active { active, .. } => {
+            format!("go.SetActive({})", if *active { "True" } else { "False" })
+        }
+        Edit::Enable {
+            component,
+            index,
+            enabled,
+            ..
+        } => format!(
+            "private({}).enabled = {}",
+            python_component(component, *index),
+            if *enabled { "True" } else { "False" }
+        ),
+        Edit::Set {
+            component,
+            index,
+            member,
+            value_kind,
+            value_type,
+            value,
+            ..
+        } => {
+            let target = format!("private({}).{member}", python_component(component, *index));
+            let v = python_literal(value_kind, value_type, value);
+            if value_kind == "asset" && !value.is_null() {
+                // Keep the current one if the game hasn't loaded the asset yet.
+                format!("{target} = {v} or {target}")
+            } else {
+                format!("{target} = {v}")
+            }
+        }
+        Edit::Create { .. } => String::new(),
+    }
+}
+
+/// A Python expression for a value from the inspector; private() turns it into the
+/// member's type (a string into an enum value, a Color into a Color32…).
+fn python_literal(kind: &str, ty: &str, value: &Value) -> String {
+    let numbers = |n: usize, whole: bool| {
+        let mut list: Vec<f64> = value
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        list.resize(n, 0.0);
+        list.iter()
+            .map(|x| {
+                if whole {
+                    format!("{}", x.round() as i64)
+                } else {
+                    python_number(*x)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match kind {
+        "bool" => if value.as_bool().unwrap_or(false) {
+            "True"
+        } else {
+            "False"
+        }
+        .to_owned(),
+        "int" => format!("{}", value.as_f64().unwrap_or(0.0).round() as i64),
+        "float" => python_number(value.as_f64().unwrap_or(0.0)),
+        "string" | "enum" => python_string(value.as_str().unwrap_or_default()),
+        "vector2" => format!("vec2({})", numbers(2, false)),
+        "vector3" => format!("vec3({})", numbers(3, false)),
+        "vector4" => format!("vec4({})", numbers(4, false)),
+        "vector2i" => format!(
+            "find_class(\"UnityEngine.Vector2Int\")({})",
+            numbers(2, true)
+        ),
+        "vector3i" => format!(
+            "find_class(\"UnityEngine.Vector3Int\")({})",
+            numbers(3, true)
+        ),
+        "rect" => format!("rect({})", numbers(4, false)),
+        "rotation" => format!("rotation({})", numbers(3, false)),
+        "color" => format!("color({})", numbers(4, false)),
+        "asset" => match value.get("name").and_then(Value::as_str).or(value.as_str()) {
+            Some(name) => format!("asset({}, {})", python_string(ty), python_string(name)),
+            None => "None".to_owned(),
+        },
+        _ => "None".to_owned(),
+    }
+}
+
+/// At float precision, like the C# (Unity's values are floats).
+fn python_number(x: f64) -> String {
+    if x.is_nan() {
+        "float(\"nan\")".to_owned()
+    } else if x.is_infinite() {
+        if x > 0.0 {
+            "float(\"inf\")"
+        } else {
+            "float(\"-inf\")"
+        }
+        .to_owned()
+    } else {
+        let value = x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+        let text = value.to_string();
+        if text == "-0" { "0".to_owned() } else { text }
+    }
+}
+
+fn python_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// --- The Rust ---
+
+const RUST_HEADER: &str =
+    "// Written by the live editor in Toto's Mod Loader, from LiveEdits/edits.json.
+// Make changes in the live editor: it replaces this file when you record more.
+// Your own code goes in src/lib.rs; toto::entry! runs this after main.
+#[allow(unused_imports)]
+use toto::*;
+
+pub fn apply() {";
+
+/// The changes as Rust for the toto crate (rust/README.md has its functions). With no
+/// changes, an `apply` that does nothing: every Rust mod has this file.
+pub fn generate_rust(edits: &[Edit]) -> String {
+    let mut out = RUST_HEADER.to_owned();
+    let mut first = true;
+    for block in blocks(edits.iter().filter(|e| !e.keeps())) {
+        write_rust_block(&mut out, &block, "when_in", &mut first);
+    }
+    let kept: Vec<&Edit> = edits.iter().filter(|e| e.keeps()).collect();
+    if !kept.is_empty() {
+        out.push_str(
+            "\n\n    // Set again every frame, because the game keeps changing them back.",
+        );
+        first = true;
+        for block in blocks(kept.into_iter()) {
+            write_rust_block(&mut out, &block, "every_in", &mut first);
+        }
+    }
+    out.push_str(if edits.is_empty() { "}\n" } else { "\n}\n" });
+    out
+}
+
+fn write_rust_block(out: &mut String, block: &Block, helper: &str, first: &mut bool) {
+    out.push_str(if *first { "\n" } else { "\n\n" });
+    *first = false;
+    if let [
+        Edit::Create {
+            parent,
+            element,
+            name,
+            ..
+        },
+    ] = block.edits.as_slice()
+    {
+        let _ = writeln!(out, "    // New {element}: {name}");
+        match parent {
+            Some(parent) => {
+                let _ = write!(
+                    out,
+                    "    when_in({}, {}, |parent| {{\n        make({}, Some(&parent), {});\n    }});",
+                    rust_string(&parent.scene),
+                    rust_string(&parent.path),
+                    rust_string(element),
+                    rust_string(name)
+                );
+            }
+            None => {
+                let _ = write!(
+                    out,
+                    "    make({}, None, {});",
+                    rust_string(element),
+                    rust_string(name)
+                );
+            }
+        }
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "    // {} ({})",
+        block.target.label().replace("\\/", "/"),
+        block.target.scene
+    );
+    let _ = writeln!(
+        out,
+        "    {helper}({}, {}, |go| {{",
+        rust_string(&block.target.scene),
+        rust_string(&block.target.path)
+    );
+    for edit in &block.edits {
+        out.push_str(&rust_statement(edit));
+    }
+    out.push_str("    });");
+}
+
+fn rust_component(component: &str, index: u32) -> String {
+    if index == 0 {
+        format!("go.component({})", rust_string(component))
+    } else {
+        format!("go.component_at({}, {index})", rust_string(component))
+    }
+}
+
+fn rust_statement(edit: &Edit) -> String {
+    match edit {
+        Edit::Active { active, .. } => format!("        go.set_active({active});\n"),
+        Edit::Enable {
+            component,
+            index,
+            enabled,
+            ..
+        } => format!(
+            "        if let Some(c) = {} {{\n            c.set(\"enabled\", {enabled});\n        }}\n",
+            rust_component(component, *index)
+        ),
+        Edit::Set {
+            component,
+            index,
+            member,
+            value_kind,
+            value_type,
+            value,
+            ..
+        } => {
+            let get = rust_component(component, *index);
+            let member = rust_string(member);
+            if value_kind == "asset"
+                && let Some(name) = value.get("name").and_then(Value::as_str).or(value.as_str())
+            {
+                // Keep the current one if the game hasn't loaded the asset yet.
+                return format!(
+                    "        if let (Some(c), Some(asset)) = ({get}, asset({}, {})) {{\n            c.set({member}, asset);\n        }}\n",
+                    rust_string(value_type),
+                    rust_string(name)
+                );
+            }
+            format!(
+                "        if let Some(c) = {get} {{\n            c.set({member}, {});\n        }}\n",
+                rust_literal(value_kind, value)
+            )
+        }
+        Edit::Create { .. } => String::new(),
+    }
+}
+
+/// A Rust expression for a value from the inspector; the runtime turns it into the
+/// member's type (text into an enum value, a Color into a Color32…).
+fn rust_literal(kind: &str, value: &Value) -> String {
+    let numbers = |n: usize, whole: bool| {
+        let mut list: Vec<f64> = value
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        list.resize(n, 0.0);
+        list.iter()
+            .map(|x| {
+                if whole {
+                    format!("{}", x.round() as i64)
+                } else {
+                    rust_number(*x)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match kind {
+        "bool" => value.as_bool().unwrap_or(false).to_string(),
+        "int" => format!("{}", value.as_f64().unwrap_or(0.0).round() as i64),
+        "float" => rust_number(value.as_f64().unwrap_or(0.0)),
+        "string" | "enum" => rust_string(value.as_str().unwrap_or_default()),
+        "vector2" => format!("vec2({})", numbers(2, false)),
+        "vector3" => format!("vec3({})", numbers(3, false)),
+        "vector4" => format!("vec4({})", numbers(4, false)),
+        "vector2i" => format!(
+            "class(\"UnityEngine.Vector2Int\").new(({}))",
+            numbers(2, true)
+        ),
+        "vector3i" => format!(
+            "class(\"UnityEngine.Vector3Int\").new(({}))",
+            numbers(3, true)
+        ),
+        "rect" => format!("rect({})", numbers(4, false)),
+        "rotation" => format!("rotation({})", numbers(3, false)),
+        "color" => format!("color({})", numbers(4, false)),
+        _ => "Value::Null".to_owned(),
+    }
+}
+
+/// An f32 literal (Unity's values are floats), always with a decimal point.
+fn rust_number(x: f64) -> String {
+    if x.is_nan() {
+        "f32::NAN".to_owned()
+    } else if x.is_infinite() {
+        if x > 0.0 {
+            "f32::INFINITY"
+        } else {
+            "f32::NEG_INFINITY"
+        }
+        .to_owned()
+    } else {
+        let value = x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+        let text = format!("{value:?}");
+        if text == "-0.0" {
+            "0.0".to_owned()
+        } else {
+            text
+        }
+    }
+}
+
+fn rust_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The mod's details for the generated plugin, read from its project.
-pub fn mod_info(project: &Path, id: &str, name: &str, version: &str, team: &str) -> ModInfo {
+pub fn mod_info(
+    project: &Path,
+    id: &str,
+    name: &str,
+    version: &str,
+    team: &str,
+    script: Option<Language>,
+) -> ModInfo {
     let plugin = fs::read_to_string(project.join(format!("{id}Plugin.cs"))).unwrap_or_default();
     let guid = plugin
         .split("id:")
@@ -1145,6 +1792,7 @@ pub fn mod_info(project: &Path, id: &str, name: &str, version: &str, team: &str)
         name: name.to_owned(),
         version: version.to_owned(),
         guid,
+        script,
     }
 }
 
@@ -1183,6 +1831,7 @@ mod tests {
             name: "MyMod".to_owned(),
             version: "1.0.0".to_owned(),
             guid: "io.github.me.mymod".to_owned(),
+            script: None,
         }
     }
 
@@ -1357,5 +2006,191 @@ mod tests {
     fn finds_the_last_name_in_a_path() {
         assert_eq!(last_segment("A/B\\/C#2"), "B\\/C#2");
         assert_eq!(last_segment("Root"), "Root");
+    }
+
+    #[test]
+    fn writes_valid_python_for_python_mods() {
+        let edits = vec![
+            set(
+                "Hud/Health",
+                "anchoredPosition",
+                json!([10.5, -2]),
+                json!([0, 0]),
+            ),
+            Edit::Active {
+                target: target("Hud/Health"),
+                active: false,
+                before: true,
+            },
+            Edit::Create {
+                parent: Some(target("Hud")),
+                element: "text".to_owned(),
+                name: "Label".to_owned(),
+                made: target("Hud/Label"),
+            },
+            Edit::Create {
+                parent: None,
+                element: "canvas".to_owned(),
+                name: "My canvas".to_owned(),
+                made: target("My canvas"),
+            },
+            Edit::Set {
+                target: target("Menu/Title"),
+                component: "UnityEngine.UI.Text".to_owned(),
+                index: 1,
+                component_public: true,
+                member: "text".to_owned(),
+                member_public: true,
+                value_kind: "string".to_owned(),
+                value_type: "System.String".to_owned(),
+                value_type_public: true,
+                value: json!("Say \"hi\"\nnow"),
+                before: json!(""),
+                keep: true,
+            },
+        ];
+        let python = generate_python(&edits);
+        assert!(crate::python::check(&python).is_empty(), "{python}");
+        assert!(python.contains(
+            "@when(\"DontDestroyOnLoad\", \"Hud/Health\")\ndef _(go):\n    private(component(go, \"UnityEngine.RectTransform\")).anchoredPosition = vec2(10.5, -2)\n    go.SetActive(False)\n"
+        ), "{python}");
+        assert!(
+            python.contains("    make(\"text\", parent, \"Label\")"),
+            "{python}"
+        );
+        assert!(
+            python.contains("make(\"canvas\", None, \"My canvas\")"),
+            "{python}"
+        );
+        // Kept changes come last, every frame; the second Text is index 1.
+        assert!(python.contains(
+            "@every(\"DontDestroyOnLoad\", \"Menu/Title\")\ndef _(go):\n    private(component(go, \"UnityEngine.UI.Text\", 1)).text = \"Say \\\"hi\\\"\\nnow\""
+        ), "{python}");
+    }
+
+    #[test]
+    fn writes_rust_for_rust_mods() {
+        let edits = vec![
+            set(
+                "Hud/Health",
+                "anchoredPosition",
+                json!([10.5, -2]),
+                json!([0, 0]),
+            ),
+            Edit::Active {
+                target: target("Hud/Health"),
+                active: false,
+                before: true,
+            },
+            Edit::Create {
+                parent: Some(target("Hud")),
+                element: "text".to_owned(),
+                name: "Label".to_owned(),
+                made: target("Hud/Label"),
+            },
+            Edit::Create {
+                parent: None,
+                element: "canvas".to_owned(),
+                name: "My canvas".to_owned(),
+                made: target("My canvas"),
+            },
+            Edit::Set {
+                target: target("Menu/Title"),
+                component: "UnityEngine.UI.Text".to_owned(),
+                index: 1,
+                component_public: true,
+                member: "text".to_owned(),
+                member_public: true,
+                value_kind: "string".to_owned(),
+                value_type: "System.String".to_owned(),
+                value_type_public: true,
+                value: json!("Say \"hi\"\nnow"),
+                before: json!(""),
+                keep: true,
+            },
+        ];
+        let rust = generate_rust(&edits);
+        if let Ok(path) = std::env::var("LIVE_EDITS_RUST_OUT") {
+            std::fs::write(path, &rust).unwrap();
+        }
+        assert!(rust.contains(
+            "    when_in(\"DontDestroyOnLoad\", \"Hud/Health\", |go| {\n        if let Some(c) = go.component(\"UnityEngine.RectTransform\") {\n            c.set(\"anchoredPosition\", vec2(10.5, -2.0));\n        }\n        go.set_active(false);\n    });"
+        ), "{rust}");
+        assert!(
+            rust.contains("        make(\"text\", Some(&parent), \"Label\");"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("    make(\"canvas\", None, \"My canvas\");"),
+            "{rust}"
+        );
+        // Kept changes come last, every frame; the second Text is index 1.
+        assert!(rust.contains(
+            "    every_in(\"DontDestroyOnLoad\", \"Menu/Title\", |go| {\n        if let Some(c) = go.component_at(\"UnityEngine.UI.Text\", 1) {\n            c.set(\"text\", \"Say \\\"hi\\\"\\nnow\");"
+        ), "{rust}");
+        assert!(rust.trim_end().ends_with('}'), "{rust}");
+        // No changes: an apply that does nothing (every Rust mod has the file).
+        assert!(generate_rust(&[]).contains("pub fn apply() {}\n"));
+    }
+
+    #[test]
+    fn writes_valid_lua_for_lua_mods() {
+        let text = Edit::Set {
+            target: target("Menu/Title"),
+            component: "UnityEngine.UI.Text".to_owned(),
+            index: 1,
+            component_public: true,
+            member: "text".to_owned(),
+            member_public: true,
+            value_kind: "string".to_owned(),
+            value_type: "System.String".to_owned(),
+            value_type_public: true,
+            value: json!("Say \"hi\"\nnow"),
+            before: json!(""),
+            keep: true,
+        };
+        let edits = vec![
+            set(
+                "Hud/Health",
+                "anchoredPosition",
+                json!([10.5, -2]),
+                json!([0, 0]),
+            ),
+            Edit::Active {
+                target: target("Hud/Health"),
+                active: false,
+                before: true,
+            },
+            Edit::Create {
+                parent: Some(target("Hud")),
+                element: "text".to_owned(),
+                name: "Label".to_owned(),
+                made: target("Hud/Label"),
+            },
+            Edit::Create {
+                parent: None,
+                element: "canvas".to_owned(),
+                name: "My canvas".to_owned(),
+                made: target("My canvas"),
+            },
+            text,
+        ];
+        let lua = generate_lua(&edits);
+        assert!(crate::lua::check(&lua).is_empty(), "{lua}");
+        assert!(lua.contains(
+            "when(\"DontDestroyOnLoad\", \"Hud/Health\", function(go)\n    set(component(go, \"UnityEngine.RectTransform\"), \"anchoredPosition\", vec2(10.5, -2))\n    go:SetActive(false)\nend)"
+        ), "{lua}");
+        assert!(
+            lua.contains("    make(\"text\", parent, \"Label\")"),
+            "{lua}"
+        );
+        assert!(
+            lua.contains("make(\"canvas\", nil, \"My canvas\")"),
+            "{lua}"
+        );
+        // Kept changes come last, every frame; the second Text is component number 2.
+        assert!(lua.contains(
+            "every(\"DontDestroyOnLoad\", \"Menu/Title\", function(go)\n    set(component(go, \"UnityEngine.UI.Text\", 2), \"text\", \"Say \\\"hi\\\"\\nnow\")"
+        ), "{lua}");
     }
 }

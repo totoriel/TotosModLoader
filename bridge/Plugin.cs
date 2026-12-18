@@ -25,7 +25,13 @@ namespace TotosModLoader.LiveEditor
             // Our own object, so the editor keeps working whatever happens to BepInEx's.
             var host = new GameObject("Toto's Mod Loader live editor");
             DontDestroyOnLoad(host);
-            host.AddComponent<Runner>().Begin(Logger, Path.Combine(Paths.BepInExRootPath, "live-editor.json"));
+            // The editing copy (a second copy of the game, see ViewMode) has its own connection file.
+            if (ViewMode.On)
+            {
+                ViewMode.Begin(Logger);
+            }
+            string file = ViewMode.On ? "live-view.json" : "live-editor.json";
+            host.AddComponent<Runner>().Begin(Logger, Path.Combine(Paths.BepInExRootPath, file));
         }
     }
 
@@ -52,6 +58,7 @@ namespace TotosModLoader.LiveEditor
                 ["token"] = server.Token,
                 ["pid"] = Process.GetCurrentProcess().Id,
                 ["version"] = LiveEditorPlugin.Version,
+                ["view"] = ViewMode.On,
             }));
             SceneManager.sceneLoaded += (scene, mode) => server?.Broadcast("scenes");
             SceneManager.sceneUnloaded += scene => server?.Broadcast("scenes");
@@ -60,6 +67,10 @@ namespace TotosModLoader.LiveEditor
 
         private void Update()
         {
+            if (ViewMode.On)
+            {
+                ViewMode.Tick();
+            }
             if (server == null)
             {
                 return;
@@ -69,6 +80,15 @@ namespace TotosModLoader.LiveEditor
             while (clock.ElapsedMilliseconds < 6 && server.Requests.TryDequeue(out var request))
             {
                 Commands.Handle(request);
+            }
+        }
+
+        // After the game's own updates: the mod's "keep applying" changes win.
+        private void LateUpdate()
+        {
+            if (ViewMode.On)
+            {
+                LocalEdits.Tick();
             }
         }
 
