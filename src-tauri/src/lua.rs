@@ -427,10 +427,16 @@ pub fn pack(dir: &Path, on_line: &dyn Fn(String)) -> Result<PathBuf, String> {
 
 // --- In the game ---
 
-/// Puts the launcher's copy of the Lua runtime into a profile (or updates it).
+/// The licenses of what the Lua runtime ships (MoonSharp).
+pub const NOTICES: &str = include_str!("../../lua/THIRD-PARTY-LICENSES.txt");
+
+/// Puts the launcher's copy of the Lua runtime into a profile (or updates it), with
+/// MoonSharp's license notice.
 pub fn add_runtime(profile_dir: &Path) -> Result<(), String> {
     let dir = scripts::runtime_dir(profile_dir, RUNTIME);
     fs::create_dir_all(&dir).map_err(|e| format!("Couldn't add the Lua runtime: {e}"))?;
+    scripts::write_notices(&dir, NOTICES)
+        .map_err(|e| format!("Couldn't add the Lua runtime: {e}"))?;
     for (name, bytes) in [
         ("TotosModLoader.Lua.dll", RUNTIME_DLL),
         ("MoonSharp.Interpreter.dll", MOONSHARP_DLL),
@@ -979,6 +985,12 @@ mod tests {
             fs::read(scripts::runtime_dir(&profile, RUNTIME).join("MoonSharp.Interpreter.dll"))
                 .unwrap(),
             MOONSHARP_DLL
+        );
+        // MoonSharp's license goes with it.
+        assert_eq!(
+            fs::read_to_string(scripts::runtime_dir(&profile, RUNTIME).join(scripts::NOTICES_FILE))
+                .unwrap(),
+            NOTICES
         );
         fs::remove_dir_all(&profile).unwrap();
     }

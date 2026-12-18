@@ -806,9 +806,13 @@ pub fn pack(dir: &Path, wasm: &Path, on_line: &dyn Fn(String)) -> Result<PathBuf
 
 // --- In the game ---
 
-/// Puts the launcher's copy of the Rust runtime into a profile (or updates it).
+/// The licenses of what the Rust runtime ships (WACS, FluentValidation, ObjectPool).
+pub const NOTICES: &str = include_str!("../../rust/THIRD-PARTY-LICENSES.txt");
+
+/// Puts the launcher's copy of the Rust runtime into a profile (or updates it), with its
+/// libraries' license notices.
 pub fn add_runtime(profile_dir: &Path) -> Result<(), String> {
-    scripts::unpack_runtime(profile_dir, RUNTIME, RUNTIME_ZIP, "Rust")
+    scripts::unpack_runtime(profile_dir, RUNTIME, RUNTIME_ZIP, NOTICES, "Rust")
 }
 
 /// Puts a new build into the test profile's copy of the mod, if it's installed there, so

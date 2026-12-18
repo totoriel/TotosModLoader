@@ -57,6 +57,17 @@ Get the latest build from [Releases](https://github.com/totoriel/TotosModLoader/
 `.github/workflows/build.yml` builds both platforms on GitHub for every push, and publishes a
 release for every tag like `v0.2.0`.
 
+After adding or updating a Rust dependency, refresh the list of the libraries built into the
+app and their licenses (shown on the Settings page) with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about):
+
+```
+cargo install cargo-about --locked --features cli
+cargo about generate --offline --fail --workspace -c src-tauri/licenses/about.toml src-tauri/licenses/about.hbs -o src-tauri/licenses/rust-crates.txt
+```
+
+It stops if a library has a license that isn't in `src-tauri/licenses/about.toml`'s list.
+
 The app has no icon yet. Windows builds require `src-tauri/icons/icon.ico`, so that file is an
 empty icon (no images), and Windows shows its default program icon. Linux builds require a
 picture, so `src-tauri/icons/icon.png` is a blank one (used through `tauri.linux.conf.json`).
@@ -78,6 +89,7 @@ To add a real icon, run `cargo tauri icon <picture.png>`, which makes every size
 | `src-tauri/tauri.conf.json` | App name, window size, security policy, installer settings |
 | `src-tauri/tauri.linux.conf.json` | Linux-only settings (the blank icon, package dependencies) |
 | `src-tauri/src/lib.rs` | The backend commands the UI can call |
+| `src-tauri/src/licenses.rs`, `src-tauri/licenses/` | The licenses of what the app ships (the Settings page's list), and cargo-about's settings for the Rust libraries' list |
 | `src-tauri/src/game.rs` | Finds the game: Steam, GOG, Xbox app (Linux: Steam, including Flatpak and Snap), or a folder the user picks |
 | `src-tauri/src/thunderstore.rs` | Downloads and searches the Thunderstore mod list; mod details and READMEs; plans installs |
 | `src-tauri/src/markdown.rs` | Turns READMEs into sanitized HTML before the UI shows them |
@@ -312,8 +324,17 @@ GNU General Public License as published by the Free Software Foundation, version
 It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
 implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE).
 
-The code editor's bundled libraries keep their own licenses:
-see `public/editor/THIRD-PARTY-LICENSES.txt`.
+Everything else the app ships keeps its own license, and the app shows them all on its
+**Settings** page (**Open-source licenses**, `src-tauri/src/licenses.rs`):
+
+- the Rust libraries built into the app: `src-tauri/licenses/rust-crates.txt` (made by
+  cargo-about, see Building from source);
+- the code editor's bundled libraries: `public/editor/THIRD-PARTY-LICENSES.txt`;
+- what the Lua, Python and Rust runtimes ship (MoonSharp; IronPython, the Dynamic Language
+  Runtime, part of Python's standard library, System.Buffers; WACS, FluentValidation,
+  Microsoft.Extensions.ObjectPool): `lua/`, `python/` and `rust/THIRD-PARTY-LICENSES.txt`.
+  The launcher also puts that file next to the runtime whenever it installs one in a profile,
+  and each runtime's Thunderstore package includes it.
 
 The live editor's node icons (`public/icons/godot/`) are the [Godot Engine](https://godotengine.org)'s
 editor icons, from its 4.4-stable release, used unchanged under the MIT license

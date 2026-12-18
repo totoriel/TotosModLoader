@@ -276,9 +276,13 @@ pub fn pack(dir: &Path, on_line: &dyn Fn(String)) -> Result<PathBuf, String> {
     scripts::pack(dir, on_line, &|_, bytes| bytes)
 }
 
-/// Puts the launcher's copy of the Python runtime into a profile (or updates it).
+/// The licenses of what the Python runtime ships (IronPython, the DLR, Python's library…).
+pub const NOTICES: &str = include_str!("../../python/THIRD-PARTY-LICENSES.txt");
+
+/// Puts the launcher's copy of the Python runtime into a profile (or updates it), with
+/// its libraries' license notices.
 pub fn add_runtime(profile_dir: &Path) -> Result<(), String> {
-    scripts::unpack_runtime(profile_dir, RUNTIME, RUNTIME_ZIP, "Python")
+    scripts::unpack_runtime(profile_dir, RUNTIME, RUNTIME_ZIP, NOTICES, "Python")
 }
 
 /// Copies a saved file into the test profile's copy of the mod (see [`scripts::mirror`]).
@@ -844,6 +848,25 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn the_runtime_goes_in_with_its_licenses() {
+        let profile = std::env::temp_dir().join(format!("python-runtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&profile);
+        add_runtime(&profile).unwrap();
+        let dir = scripts::runtime_dir(&profile, RUNTIME);
+        assert!(dir.join("IronPython.dll").is_file());
+        let notices = dir.join(scripts::NOTICES_FILE);
+        assert_eq!(fs::read_to_string(&notices).unwrap(), NOTICES);
+        assert!(
+            NOTICES.contains("Python Software Foundation") && NOTICES.contains("System.Buffers")
+        );
+        // Put back even when the runtime itself is up to date.
+        fs::remove_file(&notices).unwrap();
+        add_runtime(&profile).unwrap();
+        assert!(notices.is_file());
+        fs::remove_dir_all(&profile).unwrap();
+    }
 
     #[test]
     fn finds_syntax_errors_and_what_ironpython_lacks() {

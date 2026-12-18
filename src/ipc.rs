@@ -428,6 +428,30 @@ pub async fn close_game() -> Result<(), String> {
     invoke("close_game", &()).await
 }
 
+// --- Licenses (src-tauri/src/licenses.rs) ---
+
+/// Something the app ships, and its licenses in short.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub title: String,
+    pub what: String,
+    pub license: String,
+}
+
+pub async fn licenses() -> Result<Vec<Notice>, String> {
+    invoke("licenses", &()).await
+}
+
+/// A license's full text.
+pub async fn license_text(id: &str) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        id: &'a str,
+    }
+    invoke("license_text", &Args { id }).await
+}
+
 // --- Live editor (src-tauri/src/live.rs, live_edits.rs; the game side is bridge/) ---
 
 /// What the game says about itself when the live editor connects.

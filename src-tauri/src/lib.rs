@@ -8,6 +8,7 @@ mod editing;
 mod game;
 mod install;
 mod launch;
+mod licenses;
 mod live;
 mod live_edits;
 mod logs;
@@ -1277,6 +1278,18 @@ fn live_disconnect(live: State<'_, Live>) {
     live.disconnect();
 }
 
+/// What the app ships and under which licenses (the Settings page's list).
+#[tauri::command]
+fn licenses() -> &'static [licenses::Notice] {
+    licenses::NOTICES
+}
+
+/// One license's full text.
+#[tauri::command]
+fn license_text(id: String) -> Result<&'static str, String> {
+    licenses::text(&id).ok_or_else(|| format!("No license called “{id}”."))
+}
+
 /// Asks the game's live editor something; see bridge/Commands.cs for what it knows.
 /// `copy` is the copy the live editor shows (Local when not said).
 #[tauri::command]
@@ -1424,6 +1437,8 @@ pub fn run() {
             stop_local_copy,
             local_status,
             local_to_player,
+            licenses,
+            license_text,
             live_request,
             lua_console,
             python_console,

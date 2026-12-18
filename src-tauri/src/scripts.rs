@@ -429,10 +429,12 @@ pub fn unpack_runtime(
     profile_dir: &Path,
     runtime: &str,
     zipped: &[u8],
+    notices: &str,
     language: &str,
 ) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| format!("Couldn't add the {language} runtime: {e}");
     let dir = runtime_dir(profile_dir, runtime);
+    write_notices(&dir, notices).map_err(|e| fail(&e))?;
     let stamp_path = dir.join(".launcher-runtime");
     let stamp = format!("{:x}", Sha256::digest(zipped));
     if fs::read_to_string(&stamp_path).is_ok_and(|now| now == stamp) {
@@ -461,6 +463,20 @@ pub fn unpack_runtime(
     }
     fs::write(&stamp_path, stamp).map_err(|e| fail(&e))
 }
+
+/// The license notices of the libraries a runtime ships, next to them (their licenses ask
+/// for that with every copy).
+pub fn write_notices(dir: &Path, notices: &str) -> std::io::Result<()> {
+    let path = dir.join(NOTICES_FILE);
+    if fs::read_to_string(&path).is_ok_and(|now| now == notices) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    fs::write(path, notices)
+}
+
+/// What the runtimes' license notices are called, next to them.
+pub const NOTICES_FILE: &str = "THIRD-PARTY-LICENSES.txt";
 
 /// Copies a saved file into the test profile's copy of the mod, if it's installed there,
 /// so the running game picks it up. Returns whether it did. `entry` is the file every
