@@ -227,6 +227,7 @@ fn CreateHome(
     };
 
     view! {
+        <div class="page">
         <PageHeader
             title="Create"
             subtitle="Make your own mods: write the code, build it, test it in the game and publish it, all in here."
@@ -291,29 +292,38 @@ fn CreateHome(
                     }
                     Some(list) => {
                         view! {
-                            <div class="project-list">
+                            <ul class="list-card">
                                 {list
                                     .into_iter()
                                     .map(|p| {
-                                        let target = p.clone();
+                                        let (target, on_key) = (p.clone(), p.clone());
                                         view! {
-                                            <article class="card project-card clickable" on:click=move |_| open.set(Some(target.clone()))>
-                                                <div class="project-icon">"</>"</div>
-                                                <div class="mod-body">
-                                                    <div class="mod-heading">
-                                                        <h3>{p.name.replace('_', " ")}</h3>
-                                                        <span class="chip">{p.language_name()}</span>
-                                                        <span class="mod-owner">{format!("v{} · by {}", p.version, p.team)}</span>
+                                            <li
+                                                class="list-row clickable"
+                                                tabindex="0"
+                                                on:click=move |_| open.set(Some(target.clone()))
+                                                on:keydown=move |ev| {
+                                                    if ev.key() == "Enter" {
+                                                        open.set(Some(on_key.clone()));
+                                                    }
+                                                }
+                                            >
+                                                <div class="row-icon project-icon" aria-hidden="true">"</>"</div>
+                                                <div class="row-main">
+                                                    <div class="row-title">
+                                                        <span class="row-name">{p.name.replace('_', " ")}</span>
+                                                        <span class="badge accent">{p.language_name()}</span>
+                                                        <span class="row-by">{format!("v{} · by {}", p.version, p.team)}</span>
                                                     </div>
-                                                    <p class="mod-desc one-line">{p.description.clone()}</p>
-                                                    <p class="hint one-line">{p.path.clone()}</p>
+                                                    <div class="row-desc">{p.description.clone()}</div>
+                                                    <div class="row-path">{p.path.clone()}</div>
                                                 </div>
-                                                <button class="button small">"Open"</button>
-                                            </article>
+                                                <span class="button small" aria-hidden="true">"Open"</span>
+                                            </li>
                                         }
                                     })
                                     .collect_view()}
-                            </div>
+                            </ul>
                         }
                             .into_any()
                     }
@@ -424,6 +434,7 @@ fn CreateHome(
                     <pre class="output small">{move || state.dotnet_output.with(|l| l.join("\n"))}</pre>
                 </Show>
             </form>
+        </div>
         </div>
     }
 }

@@ -33,7 +33,7 @@ pub fn ModPage(full_name: String) -> impl IntoView {
     });
 
     view! {
-        <div class="mod-page">
+        <div class="page mod-page">
             <button class="back-button" on:click=move |_| state.back()>
                 <span aria-hidden="true">"←"</span>
                 " Back"
@@ -152,7 +152,13 @@ fn PageBody(d: ModDetails, tab: RwSignal<Tab>) -> impl IntoView {
 
     let tab_button = move |value: Tab, label: String| {
         view! {
-            <button class="tab" class:active=move || tab.get() == value on:click=move |_| tab.set(value)>
+            <button
+                class="tab"
+                role="tab"
+                class:active=move || tab.get() == value
+                aria-selected=move || (tab.get() == value).to_string()
+                on:click=move |_| tab.set(value)
+            >
                 {label}
             </button>
         }
@@ -183,7 +189,7 @@ fn PageBody(d: ModDetails, tab: RwSignal<Tab>) -> impl IntoView {
             </div>
             <div class="mod-hero-actions">{install_area}</div>
         </header>
-        <nav class="tabs" role="tablist">
+        <nav class="tabs" role="tablist" aria-label="About this mod">
             {is_modpack.then(|| tab_button(Tab::Contents, contents_label))}
             {tab_button(Tab::Description, "Description".to_owned())}
             {tab_button(Tab::Versions, format!("Versions ({version_count})"))}

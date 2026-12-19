@@ -5,7 +5,8 @@ A mod manager for Hollow Knight: Silksong, for Windows and Linux, built with
 Unofficial: not affiliated with or endorsed by Team Cherry.
 
 - **Mods and modpacks** from [Thunderstore](https://thunderstore.io/c/hollow-knight-silksong/),
-  with in-app mod pages, profiles, and mod settings as forms.
+  with in-app mod pages, profiles (shared as codes), update checks, and mod settings as forms.
+  Light or dark, following Windows by default.
 - **Making mods** without leaving the app, in Lua or Python (no setup; saved changes go
   straight into the running game), Rust (compiled to WebAssembly, rebuilt into the running
   game on save) or C# (on the community template): a code editor with suggestions, build and
@@ -78,12 +79,12 @@ To add a real icon, run `cargo tauri icon <picture.png>`, which makes every size
 | Path | What it holds |
 |---|---|
 | `src/` | The UI, written in Leptos and compiled to WebAssembly |
-| `src/pages/` | One file per page: Library (with mod settings and the game log), Browse, Profiles, Create (with the mod workspace), Settings, and the mod page |
+| `src/pages/` | One file per page: Library (the active profile's page, with mod settings and the game log), Browse, Create (with the mod workspace), Settings, and the mod page; `profiles.rs` is the sidebar's profile list and the profile dialogs |
 | `src/editor.rs` | The code editor, wrapped for the Rust UI |
 | `src/format.rs` | Numbers and dates as short text ("12.3K", "3 days ago") |
 | `src/state.rs` | State the pages share: profiles, installed mods, progress, .NET output |
 | `src/ipc.rs` | How the UI calls the Rust backend, and the types they share |
-| `styles.css` | All styling; theme colors are variables at the top |
+| `styles.css` | All styling; the light and dark colors are variables at the top (the code editor's colors too) |
 | `editor/` | Source of the code editor (CodeMirror 6, JavaScript). Its build output is `public/editor/code-editor.js` |
 | `public/icons/godot/` | The Godot Engine's editor icons, for the live editor's nodes (MIT, see its `LICENSE.txt`) |
 | `src-tauri/tauri.conf.json` | App name, window size, security policy, installer settings |
@@ -191,7 +192,7 @@ New mods are written in **Lua** (the default), **Python**, **Rust** or **C#**.
   `%LOCALAPPDATA%\com.totosmodloader.desktop\dotnet`, checked against Microsoft's SHA-512.
 - **Projects** live in `Documents\Silksong Mods\<name>`. Each gets a test profile, "<name> (dev)": **Test in game**
   installs the built package into it (with its dependencies) and starts the game. If the game is already running, it
-  asks first, then closes the game and starts it again with the new build. **Play** in the sidebar asks the same way.
+  asks first, then closes the game and starts it again with the new build. **Play** on a profile asks the same way.
 - **Building** is the template's own `dotnet build -c Release`, which also packs the Thunderstore zip into
   `thunderstore/dist`. The launcher turns off the template's copy into the game's plugins folder, so a build never
   fails on a DLL the running game has locked. Errors are read from MSBuild's output and shown in the editor.

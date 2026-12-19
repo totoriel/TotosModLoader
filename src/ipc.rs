@@ -305,6 +305,34 @@ pub async fn installed_mods() -> Result<Vec<InstalledMod>, String> {
     invoke("installed_mods", &()).await
 }
 
+/// A mod in the active profile that Thunderstore has a newer version of.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct ModUpdate {
+    pub full_name: String,
+    pub name: String,
+    pub installed: String,
+    pub latest: String,
+}
+
+pub async fn mod_updates() -> Result<Vec<ModUpdate>, String> {
+    invoke("mod_updates", &()).await
+}
+
+// --- Appearance ---
+
+/// "light", "dark", or `None` to follow the system.
+pub async fn get_theme() -> Option<String> {
+    invoke("get_theme", &()).await.ok().flatten()
+}
+
+pub async fn set_theme(theme: Option<&str>) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        theme: Option<&'a str>,
+    }
+    invoke("set_theme", &Args { theme }).await
+}
+
 /// Arguments for installs: `version: None` means the latest.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

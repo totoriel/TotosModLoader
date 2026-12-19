@@ -25,6 +25,8 @@ web-sys = { version = "0.3", features = [
     "DomRect",
     "Element",
     "HtmlElement",
+    "MediaQueryList",
+    "NodeList",
     "PointerEvent",
     "Storage",
     "Url",

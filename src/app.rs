@@ -1,39 +1,24 @@
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
+    components::PLUS_ICON,
     ipc,
-    pages::{BrowsePage, CreatePage, LibraryPage, ModPage, ProfilesPage, SettingsPage},
-    state::AppState,
+    pages::{
+        BrowsePage, CreatePage, LibraryPage, ModPage, ProfileDialogs, ProfileList, SettingsPage,
+    },
+    state::{AppState, ProfileDialog},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// The active profile: its mods, their settings, the game's log, and Play.
     Library,
     Browse,
-    Profiles,
     Create,
     Settings,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [
-        Page::Library,
-        Page::Browse,
-        Page::Profiles,
-        Page::Create,
-        Page::Settings,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Page::Library => "Library",
-            Page::Browse => "Browse",
-            Page::Profiles => "Profiles",
-            Page::Create => "Create",
-            Page::Settings => "Settings",
-        }
-    }
-
     /// 24×24 stroke icons; they take their color from the surrounding text.
     pub fn icon(self) -> &'static str {
         match self {
@@ -42,9 +27,6 @@ impl Page {
             }
             Page::Browse => {
                 r#"<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>"#
-            }
-            Page::Profiles => {
-                r#"<svg viewBox="0 0 24 24"><path d="M12 3.5 3.5 8l8.5 4.5L20.5 8z"/><path d="m3.5 12.5 8.5 4.5 8.5-4.5"/><path d="m3.5 16.5 8.5 4.5 8.5-4.5"/></svg>"#
             }
             Page::Create => {
                 r#"<svg viewBox="0 0 24 24"><path d="m8.5 7-5 5 5 5"/><path d="m15.5 7 5 5-5 5"/><path d="m13.5 4.5-3 15"/></svg>"#
@@ -55,8 +37,6 @@ impl Page {
         }
     }
 }
-
-const PLAY_ICON: &str = r#"<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>"#;
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -81,11 +61,13 @@ pub fn App() -> impl IntoView {
             <Sidebar page=page version=version/>
             <main class="content">
                 // Kept (hidden) under a mod page, so Back returns to the same search and scroll.
-                <div class:hidden=move || state.current_page().is_some() || page.get() == Page::Create>
+                <div
+                    class="page"
+                    class:hidden=move || state.current_page().is_some() || page.get() == Page::Create
+                >
                     {move || match page.get() {
                         Page::Library => view! { <LibraryPage page=page/> }.into_any(),
                         Page::Browse => view! { <BrowsePage/> }.into_any(),
-                        Page::Profiles => view! { <ProfilesPage/> }.into_any(),
                         Page::Settings => view! { <SettingsPage/> }.into_any(),
                         // Always loaded below, so open files and unsaved edits survive page switches.
                         Page::Create => ().into_any(),
@@ -101,95 +83,65 @@ pub fn App() -> impl IntoView {
         </div>
         <Toasts/>
         <ConfirmDialog/>
+        <ProfileDialogs page=page/>
     }
 }
 
+/// The left column: the profiles (the active one is what Play and installs use),
+/// then the other pages.
 #[component]
 fn Sidebar(page: RwSignal<Page>, version: RwSignal<Option<String>>) -> impl IntoView {
     let state = AppState::get();
-
-    let switch_profile = move |name: String| {
-        spawn_local(async move {
-            match ipc::switch_profile(&name).await {
-                Ok(view) => {
-                    state.profiles.set(view);
-                    state.reload().await;
-                }
-                Err(e) => state.notify(e, true),
-            }
-        })
+    let go = move |p: Page| {
+        page.set(p);
+        state.close_mod_pages();
     };
-    let play = move |vanilla: bool| state.play(vanilla, false);
+    let showing = move |p: Page| page.get() == p && state.current_page().is_none();
+    let nav = move |p: Page, label: &'static str| {
+        view! {
+            <button
+                class="side-item"
+                class:active=move || showing(p)
+                aria-current=move || showing(p).then_some("page")
+                on:click=move |_| go(p)
+            >
+                <span class="side-icon" inner_html=p.icon()></span>
+                {label}
+            </button>
+        }
+    };
 
     view! {
         <aside class="sidebar">
             <div class="brand">
                 <span class="brand-name">"Toto's Mod Loader"</span>
+                <span class="brand-version">{move || version.get().map(|v| format!("v{v}"))}</span>
             </div>
-            <nav class="nav">
-                {Page::ALL
-                    .into_iter()
-                    .map(|p| {
-                        view! {
-                            <button
-                                class="nav-item"
-                                class:active=move || page.get() == p
-                                on:click=move |_| {
-                                    page.set(p);
-                                    state.close_mod_pages();
-                                }
-                            >
-                                <span class="nav-icon" inner_html=p.icon()></span>
-                                {p.label()}
-                            </button>
-                        }
-                    })
-                    .collect_view()}
-            </nav>
-            <div class="play-area">
-                <label class="field-label" for="profile-select">
-                    "Profile"
-                </label>
-                <select
-                    id="profile-select"
-                    class="select"
-                    disabled=move || state.busy.get()
-                    on:change=move |ev| switch_profile(event_target_value(&ev))
-                >
-                    <For
-                        each=move || state.profiles.get().profiles
-                        key=|p| p.name.clone()
-                        children=move |p| {
-                            let name = p.name.clone();
-                            let value = p.name.clone();
-                            view! {
-                                <option
-                                    value=value
-                                    prop:selected=move || state.profiles.with(|v| v.active == name)
-                                >
-                                    {p.name}
-                                </option>
-                            }
-                        }
-                    />
-                </select>
+            <div class="side-head">
+                <span class="side-title">"Profiles"</span>
                 <button
-                    class="button primary play"
-                    disabled=move || state.busy.get()
-                    on:click=move |_| play(false)
-                >
-                    <span class="play-icon" inner_html=PLAY_ICON></span>
-                    "Play"
-                </button>
-                <button
-                    class="text-button"
-                    disabled=move || state.busy.get()
-                    on:click=move |_| play(true)
-                >
-                    "Play without mods"
-                </button>
+                    class="icon-btn"
+                    title="New profile"
+                    aria-label="New profile"
+                    on:click=move |_| state.profile_dialog.set(Some(ProfileDialog::New))
+                    inner_html=PLUS_ICON
+                ></button>
             </div>
-            <div class="sidebar-footer">{move || version.get().map(|v| format!("v{v}"))}</div>
+            <ProfileList
+                showing=Signal::derive(move || showing(Page::Library))
+                open=move || go(Page::Library)
+            />
+            <button
+                class="side-link"
+                on:click=move |_| state.profile_dialog.set(Some(ProfileDialog::Import))
+            >
+                "Import a share code"
+            </button>
+            <div class="side-sep" role="separator"></div>
+            {nav(Page::Browse, "Browse mods")}
+            {nav(Page::Create, "Create")}
+            <div class="side-spacer"></div>
+            {nav(Page::Settings, "Settings")}
         </aside>
     }
 }
@@ -227,8 +179,10 @@ fn ConfirmDialog() -> impl IntoView {
                         aria-modal="true"
                         on:click=move |ev| ev.stop_propagation()
                     >
-                        <h2>{dialog.title}</h2>
-                        <p>{dialog.body}</p>
+                        <div class="dialog-body">
+                            <h2>{dialog.title}</h2>
+                            <p>{dialog.body}</p>
+                        </div>
                         <div class="dialog-actions">
                             <button class="button" on:click=move |_| state.answer(false)>"Cancel"</button>
                             <button class="button primary" node_ref=confirm_button on:click=move |_| state.answer(true)>

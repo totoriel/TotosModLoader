@@ -19,6 +19,9 @@ pub struct Settings {
     /// (new ones) come after these, alphabetically.
     #[serde(default)]
     pub profile_order: Vec<String>,
+    /// The launcher's look: "light" or "dark". None follows Windows (or the desktop).
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

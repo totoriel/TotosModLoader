@@ -415,6 +415,95 @@ fn installed_mods(app: AppHandle) -> Result<Vec<InstalledMod>, String> {
     Ok(Profile::active(&app)?.mods())
 }
 
+/// A mod in the active profile with a newer version on Thunderstore.
+#[derive(serde::Serialize)]
+struct ModUpdate {
+    full_name: String,
+    name: String,
+    installed: String,
+    latest: String,
+}
+
+/// The active profile's mods that Thunderstore has a newer version of.
+#[tauri::command]
+async fn mod_updates(
+    app: AppHandle,
+    catalog: State<'_, Catalog>,
+) -> Result<Vec<ModUpdate>, String> {
+    let mods = Profile::active(&app)?.mods();
+    let versions = catalog.all_versions().await?;
+    Ok(mods
+        .into_iter()
+        .filter(|m| !m.local)
+        .filter_map(|m| {
+            let latest = versions.get(&m.full_name)?.first()?.clone();
+            if !is_newer(&latest, &m.version) {
+                return None;
+            }
+            Some(ModUpdate {
+                full_name: m.full_name,
+                name: m.name,
+                installed: m.version,
+                latest,
+            })
+        })
+        .collect())
+}
+
+/// True if version `a` comes after `b` ("1.10.0" after "1.9.2"). Thunderstore
+/// versions are three numbers; anything else counts as newer only if it differs.
+fn is_newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| {
+        v.split('.')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => a != b,
+    }
+}
+
+// --- Appearance ---
+
+/// The look the user picked: "light", "dark", or none to follow the system.
+#[tauri::command]
+fn get_theme(app: AppHandle) -> Option<String> {
+    settings::load(&app).theme
+}
+
+#[tauri::command]
+fn set_theme(app: AppHandle, theme: Option<String>) -> Result<(), String> {
+    let theme = theme.filter(|t| t == "light" || t == "dark");
+    let mut saved = settings::load(&app);
+    saved.theme = theme.clone();
+    settings::save(&app, &saved)?;
+    apply_theme(&app, theme.as_deref());
+    Ok(())
+}
+
+/// Gives the window the theme: its title bar, the page's light/dark preference,
+/// and the color shown before the page draws.
+fn apply_theme(app: &AppHandle, theme: Option<&str>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let theme = match theme {
+        Some("light") => Some(tauri::Theme::Light),
+        Some("dark") => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    let _ = window.set_theme(theme);
+    let dark = theme.or_else(|| window.theme().ok()) != Some(tauri::Theme::Light);
+    let color = if dark {
+        tauri::window::Color(31, 31, 31, 255)
+    } else {
+        tauri::window::Color(243, 243, 243, 255)
+    };
+    let _ = window.set_background_color(Some(color));
+}
+
 /// Installs a mod and what it needs into the active profile: the latest version,
 /// or `version`. Also updates (or switches the version of) an installed mod.
 #[tauri::command]
@@ -1480,6 +1569,9 @@ pub fn run() {
             reorder_profiles,
             delete_profile,
             installed_mods,
+            mod_updates,
+            get_theme,
+            set_theme,
             install_mod,
             uninstall_mod,
             install_modpack,
@@ -1511,6 +1603,7 @@ pub fn run() {
             if let Ok(dir) = app.path().app_local_data_dir() {
                 editing::restore_after_crash(&dir);
             }
+            apply_theme(&app, settings::load(&app).theme.as_deref());
             std::thread::spawn(move || migrate::repoint_projects(&app));
             Ok(())
         })
@@ -1531,4 +1624,20 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer;
+
+    #[test]
+    fn compares_versions_by_number() {
+        assert!(is_newer("1.10.0", "1.9.2"));
+        assert!(is_newer("2.0.0", "1.99.99"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        // An installed version newer than Thunderstore's latest isn't an update.
+        assert!(!is_newer("1.0.0", "1.0.1"));
+        // Not three numbers: any difference counts.
+        assert!(is_newer("1.0.0-beta", "1.0.0"));
+    }
 }

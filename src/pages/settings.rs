@@ -1,10 +1,12 @@
-//! Settings: where the game is installed, and the licenses of what the app ships.
+//! Settings: where the game is installed, the launcher's look, and the licenses
+//! of what the app ships.
 
 use leptos::{ev::MouseEvent, prelude::*, task::spawn_local};
 
 use crate::{
     components::PageHeader,
     ipc::{self, GameInstall, Notice},
+    state::AppState,
 };
 
 #[component]
@@ -52,7 +54,8 @@ pub fn SettingsPage() -> impl IntoView {
     };
 
     view! {
-        <PageHeader title="Settings" subtitle="Game location and launcher preferences."/>
+        <PageHeader title="Settings" subtitle="Where the game is, and how the launcher looks."/>
+        <h2 class="group-title">"Game"</h2>
         <section class="card">
             <div class="setting-row">
                 <div class="setting-text">
@@ -140,7 +143,41 @@ pub fn SettingsPage() -> impl IntoView {
                 </button>
             </div>
         </section>
+        <h2 class="group-title">"Appearance"</h2>
+        <Appearance/>
+        <h2 class="group-title">"About"</h2>
         <Licenses/>
+    }
+}
+
+/// Light, dark, or the computer's own setting.
+#[component]
+fn Appearance() -> impl IntoView {
+    let state = AppState::get();
+    let choice = move || state.theme.get().unwrap_or_else(|| "system".to_owned());
+    view! {
+        <section class="card">
+            <div class="setting-row">
+                <div class="setting-text">
+                    <label class="setting-label" for="theme-select">"Theme"</label>
+                    <div class="setting-help">
+                        "System follows your computer's light or dark setting."
+                    </div>
+                </div>
+                <select
+                    id="theme-select"
+                    class="select"
+                    on:change=move |ev| {
+                        let value = event_target_value(&ev);
+                        state.set_theme((value != "system").then_some(value));
+                    }
+                >
+                    <option value="system" prop:selected=move || choice() == "system">"System"</option>
+                    <option value="light" prop:selected=move || choice() == "light">"Light"</option>
+                    <option value="dark" prop:selected=move || choice() == "dark">"Dark"</option>
+                </select>
+            </div>
+        </section>
     }
 }
 
@@ -176,7 +213,7 @@ fn Licenses() -> impl IntoView {
     view! {
         <section class="card licenses">
             <div class="setting-row stacked">
-                <div class="setting-label">"Open-source licenses"</div>
+                <h3 class="setting-label">"Open-source licenses"</h3>
                 <div class="setting-help">
                     "Toto's Mod Loader is free software under the GNU General Public License, version 3. "
                     "It's made with, and ships, the work of many other people, under these licenses."

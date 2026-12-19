@@ -13,5 +13,5 @@ pub use browse::BrowsePage;
 pub use create::CreatePage;
 pub use library::LibraryPage;
 pub use mod_page::ModPage;
-pub use profiles::ProfilesPage;
+pub use profiles::{ProfileDialogs, ProfileList};
 pub use settings::SettingsPage;

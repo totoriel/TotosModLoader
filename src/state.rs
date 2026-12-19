@@ -5,9 +5,10 @@
 use std::{future::Future, time::Duration};
 
 use leptos::{prelude::*, task::spawn_local};
+use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::ipc::{
-    self, CodeStatus, InstalledMod, LiveDiagnostics, ProfilesView, Progress, RustBuilt,
+    self, CodeStatus, InstalledMod, LiveDiagnostics, ModUpdate, ProfilesView, Progress, RustBuilt,
     RustSetupLine, SetupProgress,
 };
 
@@ -30,6 +31,12 @@ pub struct AppState {
     pub profiles: RwSignal<ProfilesView>,
     /// Mods in the active profile.
     pub installed: RwSignal<Vec<InstalledMod>>,
+    /// The active profile's mods that have a newer version on Thunderstore.
+    pub updates: RwSignal<Vec<ModUpdate>>,
+    /// The look the user picked: "light", "dark", or `None` to follow the system.
+    pub theme: RwSignal<Option<String>>,
+    /// The profile dialog on screen (new profile, import, share code), if any.
+    pub profile_dialog: RwSignal<Option<ProfileDialog>>,
     /// True while a job runs; only one runs at a time.
     pub busy: RwSignal<bool>,
     /// Progress of the install that's running, if any.
@@ -62,6 +69,19 @@ pub struct AppState {
     pub editing: RwSignal<bool>,
 }
 
+/// The profile dialogs, opened from the sidebar and the profile page.
+#[derive(Clone, PartialEq)]
+pub enum ProfileDialog {
+    New,
+    Import,
+    /// A share code just made, and whether it's already on the clipboard.
+    Share {
+        name: String,
+        code: String,
+        copied: bool,
+    },
+}
+
 /// A yes/no question shown in the middle of the window.
 #[derive(Clone, PartialEq)]
 pub struct Dialog {
@@ -79,6 +99,9 @@ impl AppState {
         let state = Self {
             profiles: RwSignal::new(ProfilesView::default()),
             installed: RwSignal::new(Vec::new()),
+            updates: RwSignal::new(Vec::new()),
+            theme: RwSignal::new(None),
+            profile_dialog: RwSignal::new(None),
             busy: RwSignal::new(false),
             progress: RwSignal::new(None),
             notice: RwSignal::new(None),
@@ -97,6 +120,7 @@ impl AppState {
             editing: RwSignal::new(false),
         };
         provide_context(state);
+        state.follow_theme();
         ipc::on_install_progress(move |p| state.progress.set(Some(p)));
         ipc::listen("dotnet-output", move |line: String| {
             state.dotnet_output.update(|lines| {
@@ -201,7 +225,8 @@ impl AppState {
         expect_context()
     }
 
-    /// Reads the profiles and the active profile's mods from the backend again.
+    /// Reads the profiles and the active profile's mods from the backend again,
+    /// then looks for updates in the background.
     pub async fn reload(self) {
         match ipc::get_profiles().await {
             Ok(view) => self.profiles.set(view),
@@ -211,6 +236,60 @@ impl AppState {
             Ok(mods) => self.installed.set(mods),
             Err(e) => self.notify(e, true),
         }
+        spawn_local(async move {
+            // Offline, or Thunderstore is down: the last answer stays.
+            if let Ok(list) = ipc::mod_updates().await {
+                self.updates.set(list);
+            }
+        });
+    }
+
+    /// Makes `name` the active profile and loads its mods. False (after saying
+    /// why) if that failed.
+    pub async fn switch_profile(self, name: &str) -> bool {
+        match ipc::switch_profile(name).await {
+            Ok(view) => {
+                self.profiles.set(view);
+                // The last profile's updates aren't this one's.
+                self.updates.set(Vec::new());
+                self.reload().await;
+                true
+            }
+            Err(e) => {
+                self.notify(e, true);
+                false
+            }
+        }
+    }
+
+    // --- Theme ---
+
+    /// Keeps `data-theme` on the page in step with the user's pick, or with the
+    /// system's look when they picked none.
+    fn follow_theme(self) {
+        apply_theme(None);
+        spawn_local(async move { self.theme.set(ipc::get_theme().await) });
+        Effect::new(move |_| apply_theme(self.theme.get().as_deref()));
+        if let Ok(Some(query)) = window().match_media(DARK_QUERY) {
+            let changed = Closure::<dyn Fn()>::new(move || {
+                apply_theme(self.theme.get_untracked().as_deref())
+            });
+            query.set_onchange(Some(changed.as_ref().unchecked_ref()));
+            // Both live as long as the page.
+            changed.forget();
+            std::mem::forget(query);
+        }
+    }
+
+    /// Saves the user's pick ("light", "dark" or `None` for the system's) and
+    /// gives it to the window too (its title bar).
+    pub fn set_theme(self, theme: Option<String>) {
+        self.theme.set(theme.clone());
+        spawn_local(async move {
+            if let Err(e) = ipc::set_theme(theme.as_deref()).await {
+                self.notify(e, true);
+            }
+        });
     }
 
     pub fn is_installed(self, full_name: &str) -> bool {
@@ -349,6 +428,25 @@ impl AppState {
                 Err(error) => self.notify(error, true),
             }
         });
+    }
+}
+
+const DARK_QUERY: &str = "(prefers-color-scheme: dark)";
+
+/// Sets `data-theme` ("light" or "dark") on the page, which picks the colors in
+/// styles.css. `None` follows the system.
+fn apply_theme(theme: Option<&str>) {
+    let dark = match theme {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => window()
+            .match_media(DARK_QUERY)
+            .ok()
+            .flatten()
+            .is_some_and(|query| query.matches()),
+    };
+    if let Some(root) = document().document_element() {
+        let _ = root.set_attribute("data-theme", if dark { "dark" } else { "light" });
     }
 }
 

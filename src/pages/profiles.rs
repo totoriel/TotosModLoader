@@ -1,5 +1,6 @@
-//! Profiles: separate mod setups. Click one to use it, drag to reorder, and
-//! create, delete or share them as codes.
+//! Profiles: separate mod setups, listed in the sidebar. Click one to open it
+//! (it becomes the one Play and installs use), drag to reorder, and create,
+//! import or share them in the dialogs below.
 
 use leptos::{
     ev::{KeyboardEvent, PointerEvent, SubmitEvent},
@@ -9,18 +10,29 @@ use leptos::{
 use wasm_bindgen::JsCast;
 
 use crate::{
-    components::{PageHeader, plural},
+    app::Page,
+    components::{PLAY_ICON, plural},
     ipc,
-    state::AppState,
+    state::{AppState, ProfileDialog},
 };
 
-/// Space between profile cards, in pixels (matches `.profile-list` in styles.css).
-const CARD_GAP: f64 = 10.0;
+/// Space between profile rows, in pixels (matches `.profile-list` in styles.css).
+const ROW_GAP: f64 = 2.0;
 /// How far the pointer must move before a press counts as a drag instead of a click.
 const DRAG_THRESHOLD: i32 = 4;
-const GRIP_ICON: &str = r#"<svg viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>"#;
+/// Dot colors, picked by name so a profile keeps its color when the list is reordered.
+const DOTS: [&str; 7] = [
+    "#7b6cf0", "#1f9c8a", "#d0632f", "#2b84d6", "#c94a92", "#4f9a2f", "#b8860b",
+];
 
-/// A profile card being pressed or dragged.
+fn dot_color(name: &str) -> &'static str {
+    let hash = name
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    DOTS[hash as usize % DOTS.len()]
+}
+
+/// A profile row being pressed or dragged.
 #[derive(Clone, PartialEq)]
 struct Drag {
     name: String,
@@ -28,26 +40,26 @@ struct Drag {
     start_y: i32,
     /// How far the pointer has moved since the press.
     dy: i32,
-    /// One card's height plus the gap: how far a card moves to swap places.
+    /// One row's height plus the gap: how far a row moves to swap places.
     slot: f64,
     /// False until the pointer moves past `DRAG_THRESHOLD` (until then it's a click).
     moving: bool,
 }
 
 impl Drag {
-    /// The position the card would land in if dropped now.
+    /// The position the row would land in if dropped now.
     fn target(&self, count: usize) -> usize {
         let steps = (f64::from(self.dy) / self.slot).round() as i64;
         (self.from as i64 + steps).clamp(0, count.saturating_sub(1) as i64) as usize
     }
 
-    /// Where the dragged card is drawn: it follows the pointer, but stays within the
+    /// Where the dragged row is drawn: it follows the pointer, but stays within the
     /// list. Past either end it only gives a little, to show the end was reached.
     fn follow(&self, count: usize) -> f64 {
         let dy = f64::from(self.dy);
         let top = -(self.from as f64) * self.slot;
         let bottom = count.saturating_sub(1).saturating_sub(self.from) as f64 * self.slot;
-        let give = |past: f64| (past * 0.15).min(14.0);
+        let give = |past: f64| (past * 0.15).min(10.0);
         if dy < top {
             top - give(top - dy)
         } else if dy > bottom {
@@ -57,7 +69,7 @@ impl Drag {
         }
     }
 
-    /// How far the card at `index` moves to make room (or follows the pointer, if it's this one).
+    /// How far the row at `index` moves to make room (or follows the pointer, if it's this one).
     fn offset(&self, name: &str, index: usize, count: usize) -> f64 {
         if !self.moving {
             return 0.0;
@@ -76,52 +88,35 @@ impl Drag {
     }
 }
 
+/// The profiles in the sidebar. `showing` is true while the active profile's page
+/// is on screen; `open` shows it.
 #[component]
-pub fn ProfilesPage() -> impl IntoView {
+pub fn ProfileList(
+    #[prop(into)] showing: Signal<bool>,
+    open: impl Fn() + Copy + Send + Sync + 'static,
+) -> impl IntoView {
     let state = AppState::get();
-    let new_name = RwSignal::new(String::new());
-    let code_input = RwSignal::new(String::new());
-    // The share code last made: (profile name, code).
-    let shared = RwSignal::new(None::<(String, String)>);
-    // The profile whose Delete button was clicked once and now asks for confirmation.
-    let confirm_delete = RwSignal::new(None::<String>);
 
-    let after_change = move |result: Result<ipc::ProfilesView, String>, message: String| {
-        spawn_local(async move {
-            match result {
-                Ok(view) => {
-                    state.profiles.set(view);
-                    state.reload().await;
-                    state.notify(message, false);
-                }
-                Err(e) => state.notify(e, true),
-            }
-        })
-    };
-
-    let create = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        let name = new_name.get_untracked();
-        spawn_local(async move {
-            let result = ipc::create_profile(&name).await;
-            if result.is_ok() {
-                new_name.set(String::new());
-            }
-            after_change(
-                result,
-                format!("Created “{}” and switched to it.", name.trim()),
-            );
-        });
-    };
-    // Clicking a card makes it the active profile.
+    // Opens the profile's page, making it the active profile first.
     let select = move |name: String| {
+        open();
         if state.busy.get_untracked() || state.active_profile() == name {
             return;
         }
         spawn_local(async move {
-            let result = ipc::switch_profile(&name).await;
-            after_change(result, format!("Switched to “{name}”."));
-        })
+            state.switch_profile(&name).await;
+        });
+    };
+    // ▶ on a row: plays that profile, making it the active one first.
+    let play = move |name: String| {
+        if state.busy.get_untracked() {
+            return;
+        }
+        spawn_local(async move {
+            if state.active_profile() == name || state.switch_profile(&name).await {
+                state.play(false, false);
+            }
+        });
     };
 
     // Moves a profile from one position to another and saves the new order.
@@ -154,56 +149,14 @@ pub fn ProfilesPage() -> impl IntoView {
     };
     let count = move || state.profiles.with_untracked(|v| v.profiles.len());
     let drag = RwSignal::new(None::<Drag>);
-    let delete = move |name: String| {
-        if confirm_delete.get_untracked().as_deref() != Some(name.as_str()) {
-            confirm_delete.set(Some(name));
-            return;
-        }
-        confirm_delete.set(None);
-        spawn_local(async move {
-            let result = ipc::delete_profile(&name).await;
-            if shared.with_untracked(|s| s.as_ref().is_some_and(|(n, _)| *n == name)) {
-                shared.set(None);
-            }
-            after_change(result, format!("Deleted “{name}”."));
-        });
-    };
-    let share = move |name: String| {
-        spawn_local(async move {
-            match ipc::share_profile(&name).await {
-                Ok(code) => {
-                    let copied = ipc::copy_text(&code).await.is_ok();
-                    shared.set(Some((name, code)));
-                    state.notify(
-                        if copied {
-                            "Share code copied."
-                        } else {
-                            "Share code ready: copy it below."
-                        },
-                        false,
-                    );
-                }
-                Err(e) => state.notify(e, true),
-            }
-        })
-    };
-    let import = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        let code = code_input.get_untracked();
-        state.run(move || async move {
-            let view = ipc::import_profile(&code).await?;
-            code_input.set(String::new());
-            Ok(format!("Imported the shared mods as “{}”.", view.active))
-        });
-    };
 
     view! {
-        <PageHeader
-            title="Profiles"
-            subtitle="Separate mod setups. Share yours with a code, or paste someone else's."
-        />
-        <p class="result-count">"Click a profile to use it. Drag profiles to reorder them."</p>
-        <div class="profile-list" class:sorting=move || drag.with(|d| d.as_ref().is_some_and(|d| d.moving))>
+        <div
+            class="profile-list"
+            role="list"
+            aria-label="Profiles"
+            class:sorting=move || drag.with(|d| d.as_ref().is_some_and(|d| d.moving))
+        >
             <For
                 each=move || state.profiles.get().profiles
                 key=|p| (p.name.clone(), p.mod_count)
@@ -211,9 +164,6 @@ pub fn ProfilesPage() -> impl IntoView {
                     let name = StoredValue::new(p.name.clone());
                     let is_active = Memo::new(move |_| {
                         state.profiles.with(|v| name.with_value(|n| v.active == *n))
-                    });
-                    let asks_confirm = Memo::new(move |_| {
-                        confirm_delete.with(|c| name.with_value(|n| c.as_deref() == Some(n.as_str())))
                     });
                     let is_dragged = Memo::new(move |_| {
                         drag.with(|d| d.as_ref().is_some_and(|d| d.moving && name.with_value(|n| d.name == *n)))
@@ -223,11 +173,7 @@ pub fn ProfilesPage() -> impl IntoView {
                             let Some(d) = d else { return String::new() };
                             let index = name.with_value(|n| position(n)).unwrap_or(0);
                             let offset = name.with_value(|n| d.offset(n, index, count()));
-                            match (offset, d.moving && name.with_value(|n| d.name == *n)) {
-                                (_, true) => format!("translateY({offset}px) scale(1.015)"),
-                                (0.0, false) => String::new(),
-                                _ => format!("translateY({offset}px)"),
-                            }
+                            if offset == 0.0 { String::new() } else { format!("translateY({offset}px)") }
                         })
                     };
 
@@ -235,21 +181,21 @@ pub fn ProfilesPage() -> impl IntoView {
                         if ev.button() != 0 {
                             return;
                         }
-                        // Buttons inside the card (Share, Delete) stay plain buttons.
+                        // The ▶ button stays a plain button.
                         let on_button = ev
                             .target()
                             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                             .is_some_and(|t| t.closest("button").ok().flatten().is_some());
-                        let card = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
-                        let (Some(card), false) = (card, on_button) else { return };
+                        let row = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                        let (Some(row), false) = (row, on_button) else { return };
                         let Some(from) = name.with_value(|n| position(n)) else { return };
-                        let _ = card.set_pointer_capture(ev.pointer_id());
+                        let _ = row.set_pointer_capture(ev.pointer_id());
                         drag.set(Some(Drag {
                             name: name.get_value(),
                             from,
                             start_y: ev.client_y(),
                             dy: 0,
-                            slot: card.get_bounding_client_rect().height() + CARD_GAP,
+                            slot: row.get_bounding_client_rect().height() + ROW_GAP,
                             moving: false,
                         }));
                     };
@@ -277,10 +223,6 @@ pub fn ProfilesPage() -> impl IntoView {
                         }
                     };
                     let keys = move |ev: KeyboardEvent| {
-                        // Keys pressed on the buttons inside the card are theirs.
-                        if ev.target() != ev.current_target() {
-                            return;
-                        }
                         let Some(index) = name.with_value(|n| position(n)) else { return };
                         let to = match ev.key().as_str() {
                             "Enter" | " " => {
@@ -294,115 +236,238 @@ pub fn ProfilesPage() -> impl IntoView {
                         };
                         ev.prevent_default();
                         reorder(index, to);
-                        // Moving the card in the page drops its focus; give it back.
-                        request_animation_frame(move || focus_profile_card(&name.get_value()));
+                        // Moving the row in the page drops its focus; give it back.
+                        request_animation_frame(move || focus_profile(&name.get_value()));
                     };
+                    let play_label = format!("Play with “{}”", p.name);
 
                     view! {
-                        <article
-                            class="card profile-card"
+                        <div
+                            class="profile-row"
+                            role="listitem"
                             class:active=move || is_active.get()
+                            class:current=move || is_active.get() && showing.get()
                             class:dragging=move || is_dragged.get()
                             style:transform=transform
                             data-profile=p.name.clone()
-                            tabindex="0"
-                            title="Click to use this profile. Drag to reorder (or Alt+↑/↓)."
                             on:pointerdown=press
                             on:pointermove=pointer_move
                             on:pointerup=release
                             on:pointercancel=move |_| drag.set(None)
-                            on:keydown=keys
                         >
-                            <span class="grip" aria-hidden="true" inner_html=GRIP_ICON></span>
-                            <div class="profile-main">
-                                <h3>{p.name.clone()}</h3>
-                                <span class="setting-help">{plural(p.mod_count, "mod")}</span>
-                                <Show when=move || is_active.get()>
-                                    <span class="badge ok">"Active"</span>
-                                </Show>
+                            <div
+                                class="profile-item"
+                                role="button"
+                                tabindex="0"
+                                aria-current=move || (is_active.get() && showing.get()).then_some("page")
+                                title="Click to open this profile. Drag to reorder (or Alt+↑/↓)."
+                                on:keydown=keys
+                            >
+                                <span class="profile-dot" style:background=dot_color(&p.name)></span>
+                                <span class="profile-name">{p.name.clone()}</span>
+                                <span class="profile-count" title=plural(p.mod_count, "mod")>{p.mod_count}</span>
                             </div>
-                            <div class="setting-actions">
-                                <button class="button small" on:click=move |_| share(name.get_value())>
-                                    "Share"
-                                </button>
-                                <button
-                                    class="button small danger"
-                                    disabled=move || state.busy.get()
-                                    on:click=move |_| delete(name.get_value())
-                                >
-                                    {move || if asks_confirm.get() { "Click again to delete" } else { "Delete" }}
-                                </button>
-                            </div>
-                        </article>
+                            <button
+                                class="profile-play"
+                                title=play_label.clone()
+                                aria-label=play_label
+                                disabled=move || state.busy.get()
+                                on:click=move |_| play(name.get_value())
+                                inner_html=PLAY_ICON
+                            ></button>
+                        </div>
                     }
                 }
             />
         </div>
-        {move || {
-            shared
-                .get()
-                .map(|(name, code)| {
-                    view! {
-                        <section class="card share-panel">
-                            <div class="setting-label">"Share code for “" {name} "”"</div>
-                            <textarea class="input code" readonly rows="3" prop:value=code></textarea>
-                            <p class="setting-help">
-                                "Anyone with this launcher can paste it under Import to get the same mods, at the same versions."
-                            </p>
-                        </section>
-                    }
-                })
-        }}
-        <div class="form-grid">
-            <form class="card form-card" on:submit=create>
-                <h2>"New profile"</h2>
-                <p class="setting-help">"Starts empty, with just the mod loader."</p>
-                <input
-                    class="input"
-                    placeholder="Name, e.g. Speedrun"
-                    maxlength="40"
-                    prop:value=move || new_name.get()
-                    on:input=move |ev| new_name.set(event_target_value(&ev))
-                />
-                <button
-                    class="button primary"
-                    type="submit"
-                    disabled=move || new_name.with(|n| n.trim().is_empty())
-                >
-                    "Create"
-                </button>
-            </form>
-            <form class="card form-card" on:submit=import>
-                <h2>"Import a share code"</h2>
-                <p class="setting-help">"Creates a new profile with the same mods."</p>
-                <textarea
-                    class="input code"
-                    rows="2"
-                    placeholder="MODLIST1:…"
-                    prop:value=move || code_input.get()
-                    on:input=move |ev| code_input.set(event_target_value(&ev))
-                ></textarea>
-                <button
-                    class="button"
-                    type="submit"
-                    disabled=move || state.busy.get() || code_input.with(|c| c.trim().is_empty())
-                >
-                    "Import"
-                </button>
-            </form>
-        </div>
     }
 }
 
-fn focus_profile_card(name: &str) {
+fn focus_profile(name: &str) {
     // Profile names can't contain quotes or backslashes, so this selector is safe.
-    let selector = format!(r#".profile-card[data-profile="{name}"]"#);
-    if let Some(card) = document()
+    let selector = format!(r#".profile-row[data-profile="{name}"] .profile-item"#);
+    if let Some(item) = document()
         .query_selector(&selector)
         .ok()
         .flatten()
         .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        let _ = card.focus();
+        let _ = item.focus();
+    }
+}
+
+/// New profile, Import a share code, and a share code just made.
+#[component]
+pub fn ProfileDialogs(page: RwSignal<Page>) -> impl IntoView {
+    let state = AppState::get();
+    let new_name = RwSignal::new(String::new());
+    let code_input = RwSignal::new(String::new());
+    let field = NodeRef::<leptos::html::Input>::new();
+    let code_field = NodeRef::<leptos::html::Textarea>::new();
+
+    let close = move || state.profile_dialog.set(None);
+    let show_profile = move || {
+        page.set(Page::Library);
+        state.close_mod_pages();
+    };
+    // Each dialog starts with the focus in its field.
+    Effect::new(move |_| {
+        let kind = state.profile_dialog.with(|d| match d {
+            Some(ProfileDialog::New) => 1,
+            Some(ProfileDialog::Import) => 2,
+            _ => 0,
+        });
+        request_animation_frame(move || {
+            let _ = match kind {
+                1 => field.get_untracked().map(|input| input.focus()),
+                2 => code_field.get_untracked().map(|input| input.focus()),
+                _ => None,
+            };
+        });
+    });
+
+    let create = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let name = new_name.get_untracked();
+        spawn_local(async move {
+            match ipc::create_profile(&name).await {
+                Ok(view) => {
+                    new_name.set(String::new());
+                    close();
+                    show_profile();
+                    state.profiles.set(view);
+                    state.updates.set(Vec::new());
+                    state.reload().await;
+                    state.notify(format!("Created “{}”.", name.trim()), false);
+                }
+                Err(e) => state.notify(e, true),
+            }
+        });
+    };
+    let import = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let code = code_input.get_untracked();
+        close();
+        show_profile();
+        state.run(move || async move {
+            let view = ipc::import_profile(&code).await?;
+            code_input.set(String::new());
+            Ok(format!("Imported the shared mods as “{}”.", view.active))
+        });
+    };
+    let copy = move |code: String| {
+        spawn_local(async move {
+            match ipc::copy_text(&code).await {
+                Ok(()) => state.notify("Share code copied.", false),
+                Err(e) => state.notify(e, true),
+            }
+        })
+    };
+
+    move || {
+        state.profile_dialog.get().map(|dialog| {
+            let body = match dialog {
+                ProfileDialog::New => view! {
+                    <form class="dialog card" role="dialog" aria-modal="true" aria-labelledby="profile-dialog-title" on:submit=create>
+                        <div class="dialog-body">
+                            <h2 id="profile-dialog-title">"New profile"</h2>
+                            <p>"A separate set of mods. It starts empty, with just the mod loader."</p>
+                            <label class="field">
+                                <span class="field-label">"Name"</span>
+                                <input
+                                    class="input"
+                                    node_ref=field
+                                    placeholder="e.g. Speedrun"
+                                    maxlength="40"
+                                    prop:value=move || new_name.get()
+                                    on:input=move |ev| new_name.set(event_target_value(&ev))
+                                />
+                            </label>
+                        </div>
+                        <div class="dialog-actions">
+                            <button type="button" class="button" on:click=move |_| close()>"Cancel"</button>
+                            <button
+                                type="submit"
+                                class="button primary"
+                                disabled=move || new_name.with(|n| n.trim().is_empty())
+                            >
+                                "Create"
+                            </button>
+                        </div>
+                    </form>
+                }
+                .into_any(),
+                ProfileDialog::Import => view! {
+                    <form class="dialog card" role="dialog" aria-modal="true" aria-labelledby="profile-dialog-title" on:submit=import>
+                        <div class="dialog-body">
+                            <h2 id="profile-dialog-title">"Import a share code"</h2>
+                            <p>"Paste a code someone shared. You get a new profile with the same mods, at the same versions."</p>
+                            <label class="field">
+                                <span class="field-label">"Share code"</span>
+                                <textarea
+                                    class="input code"
+                                    node_ref=code_field
+                                    rows="4"
+                                    placeholder="MODLIST1:…"
+                                    prop:value=move || code_input.get()
+                                    on:input=move |ev| code_input.set(event_target_value(&ev))
+                                ></textarea>
+                            </label>
+                        </div>
+                        <div class="dialog-actions">
+                            <button type="button" class="button" on:click=move |_| close()>"Cancel"</button>
+                            <button
+                                type="submit"
+                                class="button primary"
+                                disabled=move || state.busy.get() || code_input.with(|c| c.trim().is_empty())
+                            >
+                                "Import"
+                            </button>
+                        </div>
+                    </form>
+                }
+                .into_any(),
+                ProfileDialog::Share { name, code, copied } => {
+                    let again = code.clone();
+                    view! {
+                        <div class="dialog card" role="dialog" aria-modal="true" aria-labelledby="profile-dialog-title">
+                            <div class="dialog-body">
+                                <h2 id="profile-dialog-title">{format!("Share “{name}”")}</h2>
+                                <p>
+                                    {if copied { "The code is on your clipboard. " } else { "" }}
+                                    "Anyone with this launcher can import it to get the same mods, at the same versions."
+                                </p>
+                                <textarea class="input code" readonly rows="4" aria-label="Share code" prop:value=code></textarea>
+                            </div>
+                            <div class="dialog-actions">
+                                <button type="button" class="button" on:click=move |_| copy(again.clone())>
+                                    {if copied { "Copy again" } else { "Copy" }}
+                                </button>
+                                <button type="button" class="button primary" on:click=move |_| close()>"Done"</button>
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                }
+            };
+            view! {
+                <div
+                    class="dialog-backdrop"
+                    on:click=move |ev| {
+                        // Only a click on the backdrop itself, not one inside the dialog.
+                        if ev.target() == ev.current_target() {
+                            close();
+                        }
+                    }
+                    on:keydown=move |ev| {
+                        if ev.key() == "Escape" {
+                            close();
+                        }
+                    }
+                >
+                    {body}
+                </div>
+            }
+        })
     }
 }
