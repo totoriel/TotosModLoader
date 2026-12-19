@@ -4266,3 +4266,208 @@ textarea.input.tiny {
   white-space: pre-wrap;
   user-select: text;
 }
+
+/* --- Undo/redo, camera, scripts --- */
+.tool-pair {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.icon-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.icon-tool:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.icon-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Redo: the undo arrow, the other way. */
+.icon-tool.flip .gd-icon {
+  transform: scaleX(-1);
+}
+
+.button.with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.button.with-icon .gd-icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* What the game's camera shows, and what the player sees (Godot's Camera2D frame). */
+.cam-frame {
+  position: absolute;
+  border: 2px solid #c58bff;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.cam-frame.player {
+  border-color: #5fc4ff;
+  border-style: dashed;
+}
+
+.cam-label {
+  position: absolute;
+  top: -20px;
+  left: -2px;
+  padding: 1px 6px;
+  border-radius: 4px 4px 4px 0;
+  background: #c58bff;
+  color: #14101c;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cam-frame.player .cam-label {
+  background: #5fc4ff;
+  color: #0c1620;
+}
+
+/* Godot's revert icon, next to a value changed from the game's own. */
+.insp-row.changed .insp-label {
+  color: var(--text);
+}
+
+.gd-revert {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gd-revert:hover {
+  background: var(--surface-hover);
+}
+
+.gd-revert .gd-icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* The script icon in the tree: a button (the game's script, or yours). */
+button.gd-script {
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+button.gd-script:hover,
+button.gd-script.mine {
+  opacity: 1;
+}
+
+button.gd-script.mine .gd-icon {
+  filter: drop-shadow(0 0 3px rgb(139 124 246 / 0.7));
+}
+
+.gd-attach {
+  margin-left: auto;
+  margin-right: 6px;
+}
+
+.gd-attach .gd-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.gd-class-head.still {
+  cursor: default;
+}
+
+.gd-script-box .script-row {
+  gap: 8px;
+}
+
+.gd-script-box .link-row {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-new {
+  margin: 6px 12px 4px;
+}
+
+/* A game script's outline: names only. */
+.outline-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 92vw);
+  max-height: 84vh;
+}
+
+.outline-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.outline-script h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 6px;
+  font-size: 15px;
+}
+
+.outline-methods {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.outline-method {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+
+.outline-method:hover {
+  background: var(--surface-hover);
+}
+
+.outline-sig {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.outline-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}

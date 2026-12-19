@@ -97,6 +97,15 @@ pub enum Edit {
         active: bool,
         before: bool,
     },
+    /// A script of the mod attached to an object: it runs on the object whenever it
+    /// appears (ready, then process every frame), like a Godot script on its node.
+    Attach {
+        target: Target,
+        /// The script's file in the project ("scripts/bell.lua").
+        script: String,
+        /// What the code calls it: the module ("scripts/bell", "bell") or the C# class.
+        name: String,
+    },
     /// A new interface element.
     Create {
         /// None for a new canvas of its own.
@@ -114,7 +123,8 @@ impl Edit {
         match self {
             Edit::Set { target, .. }
             | Edit::Enable { target, .. }
-            | Edit::Active { target, .. } => target,
+            | Edit::Active { target, .. }
+            | Edit::Attach { target, .. } => target,
             Edit::Create { made, .. } => made,
         }
     }
@@ -152,6 +162,18 @@ impl Edit {
                 },
             ) => a == b && ca == cb && ia == ib,
             (Edit::Active { target: a, .. }, Edit::Active { target: b, .. }) => a == b,
+            (
+                Edit::Attach {
+                    target: a,
+                    script: sa,
+                    ..
+                },
+                Edit::Attach {
+                    target: b,
+                    script: sb,
+                    ..
+                },
+            ) => a == b && sa == sb,
             _ => false,
         }
     }
@@ -164,7 +186,7 @@ impl Edit {
                 enabled, before, ..
             } => enabled == before,
             Edit::Active { active, before, .. } => active == before,
-            Edit::Create { .. } => false,
+            Edit::Create { .. } | Edit::Attach { .. } => false,
         }
     }
 
@@ -348,7 +370,8 @@ pub fn renamed(
         match edit {
             Edit::Set { target, .. }
             | Edit::Enable { target, .. }
-            | Edit::Active { target, .. } => {
+            | Edit::Active { target, .. }
+            | Edit::Attach { target, .. } => {
                 if target.within(from) {
                     *target = target.moved(from, to_path);
                 }
@@ -389,6 +412,275 @@ pub fn set_keep(
     store(project, info, &edits)
 }
 
+/// A script attached to an object in the live editor: the file made for it, and the changes.
+#[derive(Serialize)]
+pub struct Attached {
+    /// The new script, relative to the project.
+    pub path: String,
+    pub view: EditsView,
+}
+
+/// Attaches a new script to an object, like Godot's "Attach Script": a file in the mod's
+/// language (named after the object) with a `ready` that runs when the object appears and
+/// a `process` that runs every frame while it's there, and the change that runs it there.
+/// C# mods get a MonoBehaviour (Unity's own scripts: Start and Update).
+pub fn attach(
+    project: &Path,
+    info: &ModInfo,
+    target: Target,
+    object: &str,
+) -> Result<Attached, String> {
+    let failed = |e: std::io::Error| format!("Couldn't make the script: {e}");
+    let words = words(object);
+    let where_ = format!(
+        "{} (in {}, {})",
+        object.trim(),
+        target.scene,
+        target.path.replace("\\/", "/")
+    );
+    let (path, name, text) = match info.script {
+        Some(Language::Lua) => {
+            let module = unused(project, &snake(&words), |m| format!("scripts/{m}.lua"));
+            let text = format!(
+                "-- Attached to {where_} in the live editor.
+-- The game runs `ready` when the object appears, and `process` every frame while it's there,
+-- like a Godot script's _ready and _process. `node` is the object, `dt` the seconds since
+-- the last frame.
+local script = {{}}
+
+function script.ready(node)
+end
+
+function script.process(node, dt)
+end
+
+return script
+"
+            );
+            (
+                format!("scripts/{module}.lua"),
+                format!("scripts/{module}"),
+                text,
+            )
+        }
+        Some(Language::Python) => {
+            let module = unused(project, &snake(&words), |m| format!("scripts/{m}.py"));
+            let package = project.join("scripts").join("__init__.py");
+            if !package.is_file() {
+                fs::create_dir_all(project.join("scripts")).map_err(failed)?;
+                fs::write(
+                    &package,
+                    "# The scripts attached to objects in the live editor (a package, so they import).\n",
+                )
+                .map_err(failed)?;
+            }
+            let text = format!(
+                "# Attached to {where_} in the live editor.
+# The game calls `ready` when the object appears, and `process` every frame while it's there,
+# like a Godot script's _ready and _process. `node` is the object, `dt` the seconds since
+# the last frame.
+
+
+def ready(node):
+    pass
+
+
+def process(node, dt):
+    pass
+"
+            );
+            (format!("scripts/{module}.py"), module, text)
+        }
+        Some(Language::Rust) => {
+            let module = unused(project, &snake(&words), |m| format!("src/scripts/{m}.rs"));
+            add_rust_module(project, &module).map_err(failed)?;
+            let text = format!(
+                "//! Attached to {where_} in the live editor.
+//! The game calls `ready` when the object appears, and `process` every frame while it's
+//! there, like a Godot script's _ready and _process. `node` is the object, `dt` the seconds
+//! since the last frame.
+
+#[allow(unused_imports)]
+use toto::*;
+
+#[allow(unused_variables)]
+pub fn ready(node: Obj) {{}}
+
+#[allow(unused_variables)]
+pub fn process(node: Obj, dt: f32) {{}}
+"
+            );
+            (format!("src/scripts/{module}.rs"), module, text)
+        }
+        None => {
+            let class = unused(project, &format!("{}Script", pascal(&words)), |c| {
+                format!("Scripts/{c}.cs")
+            });
+            let text = format!(
+                "using UnityEngine;
+
+namespace {ns}.Scripts;
+
+/// <summary>
+/// Attached to {where_} in the live editor: your mod adds it to the object whenever it
+/// appears. Unity runs Start once, then Update every frame, like a Godot script's _ready
+/// and _process.
+/// </summary>
+public sealed class {class} : MonoBehaviour
+{{
+    private void Start()
+    {{
+    }}
+
+    private void Update()
+    {{
+    }}
+}}
+",
+                ns = info.namespace
+            );
+            (format!("Scripts/{class}.cs"), class, text)
+        }
+    };
+    let file = project.join(&path);
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(failed)?;
+    }
+    fs::write(&file, text).map_err(failed)?;
+    let view = record(
+        project,
+        info,
+        Edit::Attach {
+            target,
+            script: path.clone(),
+            name,
+        },
+    )?;
+    Ok(Attached { path, view })
+}
+
+/// A name's words, ASCII letters and digits only ("Hornet Needle (1)" → Hornet, Needle, 1).
+fn words(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut previous_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            // camelCase and PascalCase split too.
+            if c.is_ascii_uppercase() && previous_lower && !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            word.push(c);
+        } else if !word.is_empty() {
+            out.push(std::mem::take(&mut word));
+            previous_lower = false;
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    if out.is_empty() {
+        out.push("node".to_owned());
+    }
+    out
+}
+
+/// hornet_needle_1 (a name for Lua, Python and Rust).
+fn snake(words: &[String]) -> String {
+    let name = words
+        .iter()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("_");
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("node_{name}")
+    } else {
+        name
+    }
+}
+
+/// HornetNeedle1 (a C# class name).
+fn pascal(words: &[String]) -> String {
+    let name: String = words
+        .iter()
+        .map(|w| {
+            let mut chars = w.chars();
+            chars.next().map_or(String::new(), |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("Node{name}")
+    } else {
+        name
+    }
+}
+
+/// `base`, or base_2, base_3… (Base2… for C#) when that file is taken.
+fn unused(project: &Path, base: &str, file: impl Fn(&str) -> String) -> String {
+    let separator = if base.contains('_') || base.chars().all(|c| !c.is_ascii_uppercase()) {
+        "_"
+    } else {
+        ""
+    };
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while project.join(file(&name)).exists() {
+        name = format!("{base}{separator}{n}");
+        n += 1;
+    }
+    name
+}
+
+/// A Rust mod's attached scripts are modules of `src/scripts/`: lists the new one in
+/// `src/scripts/mod.rs`, and `mod scripts;` in `src/lib.rs` the first time.
+fn add_rust_module(project: &Path, module: &str) -> std::io::Result<()> {
+    let dir = project.join("src").join("scripts");
+    fs::create_dir_all(&dir)?;
+    let list = dir.join("mod.rs");
+    let mut text = fs::read_to_string(&list).unwrap_or_else(|_| {
+        "//! The scripts attached to objects in the live editor (LiveEdits runs them).\n\n"
+            .to_owned()
+    });
+    let line = format!("pub mod {module};");
+    if !text.lines().any(|l| l.trim() == line) {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        fs::write(&list, text)?;
+    }
+    let lib = project.join("src").join("lib.rs");
+    let source = fs::read_to_string(&lib)?;
+    if !source
+        .lines()
+        .any(|l| matches!(l.trim(), "mod scripts;" | "pub mod scripts;"))
+    {
+        // After the file's leading doc comments and attributes, before the code.
+        let mut at = 0;
+        for line in source.split_inclusive('\n') {
+            let t = line.trim_start();
+            if t.starts_with("//!") || t.starts_with("#![") || t.trim().is_empty() {
+                at += line.len();
+            } else {
+                break;
+            }
+        }
+        let mut patched = String::with_capacity(source.len() + 16);
+        patched.push_str(&source[..at]);
+        patched.push_str("mod scripts;\n");
+        if !source[at..].starts_with('\n') {
+            patched.push('\n');
+        }
+        patched.push_str(&source[at..]);
+        fs::write(&lib, patched)?;
+    }
+    Ok(())
+}
+
 /// Writes LiveEdits.cs, or removes it when there are no changes (a plugin that
 /// does nothing would only slow the game's start). Returns its path in the project.
 fn write_code(project: &Path, info: &ModInfo, edits: &[Edit]) -> Result<Option<String>, String> {
@@ -426,6 +718,9 @@ struct Block<'a> {
 fn blocks<'a>(edits: impl Iterator<Item = &'a Edit>) -> Vec<Block<'a>> {
     let mut list: Vec<Block<'a>> = Vec::new();
     for edit in edits {
+        if let Edit::Attach { .. } = edit {
+            continue;
+        }
         if let Edit::Create { .. } = edit {
             // Each new element is its own step, in order.
             list.push(Block {
@@ -448,10 +743,43 @@ fn blocks<'a>(edits: impl Iterator<Item = &'a Edit>) -> Vec<Block<'a>> {
     list
 }
 
+/// The scripts attached to objects: (object, file, what the code calls it).
+fn attached(edits: &[Edit]) -> Vec<(&Target, &str, &str)> {
+    edits
+        .iter()
+        .filter_map(|e| match e {
+            Edit::Attach {
+                target,
+                script,
+                name,
+            } => Some((target, script.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn generate(edits: &[Edit], info: &ModInfo) -> String {
     let mut once = String::new();
     for block in blocks(edits.iter().filter(|e| !e.keeps())) {
         write_block(&mut once, &block, "When");
+    }
+    for (target, script, name) in attached(edits) {
+        if !once.is_empty() {
+            once.push('\n');
+        }
+        let _ = writeln!(
+            once,
+            "        // Script attached to {} ({}): {script}",
+            target.label().replace("\\/", "/"),
+            target.scene
+        );
+        let _ = writeln!(
+            once,
+            "        When({}, {}, go => Attach<global::{}.Scripts.{name}>(go));",
+            cs_string(&target.scene),
+            cs_string(&target.path),
+            info.namespace
+        );
     }
     let mut every = String::new();
     for block in blocks(edits.iter().filter(|e| e.keeps())) {
@@ -602,7 +930,7 @@ fn statement(edit: &Edit) -> String {
                 format!("SetMember({c}, {}, {literal});", cs_string(member))
             }
         }
-        Edit::Create { .. } => String::new(),
+        Edit::Create { .. } | Edit::Attach { .. } => String::new(),
     }
 }
 
@@ -790,6 +1118,14 @@ using Object = UnityEngine.Object;
 
 /// The same in every LiveEdits.cs. `Make` matches the live editor's (bridge/Builder.cs).
 const HELPERS: &str = r##"
+    /// <summary>Adds a script of the mod to an object (once: it stays while the object does).</summary>
+    private static void Attach<T>(GameObject go) where T : Component
+    {
+        if (go.GetComponent<T>() == null)
+        {
+            go.AddComponent<T>();
+        }
+    }
     // --- How the changes find their objects (the same in every LiveEdits.cs) ---
 
     private readonly HashSet<long> done = new HashSet<long>();
@@ -1167,6 +1503,27 @@ pub fn generate_lua(edits: &[Edit]) -> String {
             write_lua_block(&mut out, &block, "every");
         }
     }
+    for (target, script, name) in attached(edits) {
+        let (scene, path) = (lua_string(&target.scene), lua_string(&target.path));
+        let _ = write!(
+            out,
+            "
+-- Script attached to {} ({}): {script}
+do
+\tlocal script = require({})
+\twhen({scene}, {path}, function(node)
+\t\tif script.ready then script.ready(node) end
+\tend)
+\tevery({scene}, {path}, function(node)
+\t\tif script.process then script.process(node, class(\"Time\").deltaTime) end
+\tend)
+end
+",
+            target.label().replace("\\/", "/"),
+            target.scene,
+            lua_string(name)
+        );
+    }
     out
 }
 
@@ -1261,7 +1618,7 @@ fn lua_statement(edit: &Edit) -> String {
                 format!("set({c}, {m}, {v})")
             }
         }
-        Edit::Create { .. } => String::new(),
+        Edit::Create { .. } | Edit::Attach { .. } => String::new(),
     }
 }
 
@@ -1360,6 +1717,36 @@ pub fn generate_python(edits: &[Edit]) -> String {
             write_python_block(&mut out, &block, "every");
         }
     }
+    let scripts = attached(edits);
+    if !scripts.is_empty() {
+        out.push_str("\n\nfrom UnityEngine import Time as _Time\n");
+    }
+    for (n, (target, script, name)) in scripts.into_iter().enumerate() {
+        let (scene, path) = (python_string(&target.scene), python_string(&target.path));
+        let n = n + 1;
+        let _ = write!(
+            out,
+            "
+
+# Script attached to {} ({}): {script}
+from scripts import {name} as _script_{n}
+
+
+@when({scene}, {path})
+def _script_{n}_ready(node):
+    if hasattr(_script_{n}, \"ready\"):
+        _script_{n}.ready(node)
+
+
+@every({scene}, {path})
+def _script_{n}_process(node):
+    if hasattr(_script_{n}, \"process\"):
+        _script_{n}.process(node, _Time.deltaTime)
+",
+            target.label().replace("\\/", "/"),
+            target.scene,
+        );
+    }
     out
 }
 
@@ -1455,7 +1842,7 @@ fn python_statement(edit: &Edit) -> String {
                 format!("{target} = {v}")
             }
         }
-        Edit::Create { .. } => String::new(),
+        Edit::Create { .. } | Edit::Attach { .. } => String::new(),
     }
 }
 
@@ -1578,6 +1965,20 @@ pub fn generate_rust(edits: &[Edit]) -> String {
             write_rust_block(&mut out, &block, "every_in", &mut first);
         }
     }
+    for (target, script, name) in attached(edits) {
+        let (scene, path) = (rust_string(&target.scene), rust_string(&target.path));
+        let _ = write!(
+            out,
+            "{}
+    // Script attached to {} ({}): {script}
+    when_in({scene}, {path}, |node| crate::scripts::{name}::ready(node));
+    every_in({scene}, {path}, |node| crate::scripts::{name}::process(node, delta_time()));",
+            if first { "" } else { "\n" },
+            target.label().replace("\\/", "/"),
+            target.scene,
+        );
+        first = false;
+    }
     out.push_str(if edits.is_empty() { "}\n" } else { "\n}\n" });
     out
 }
@@ -1681,7 +2082,7 @@ fn rust_statement(edit: &Edit) -> String {
                 rust_literal(value_kind, value)
             )
         }
-        Edit::Create { .. } => String::new(),
+        Edit::Create { .. } | Edit::Attach { .. } => String::new(),
     }
 }
 
@@ -2192,5 +2593,105 @@ mod tests {
         assert!(lua.contains(
             "every(\"DontDestroyOnLoad\", \"Menu/Title\", function(go)\n    set(component(go, \"UnityEngine.UI.Text\", 2), \"text\", \"Say \\\"hi\\\"\\nnow\")"
         ), "{lua}");
+    }
+
+    #[test]
+    fn names_scripts_after_their_objects() {
+        let w = words("Hornet Needle (1)");
+        assert_eq!(snake(&w), "hornet_needle_1");
+        assert_eq!(pascal(&w), "HornetNeedle1");
+        assert_eq!(snake(&words("msk_generic_soft")), "msk_generic_soft");
+        assert_eq!(snake(&words("HeroLight")), "hero_light");
+        assert_eq!(snake(&words("3 Bells")), "node_3_bells");
+        assert_eq!(pascal(&words("(())")), "Node");
+    }
+
+    #[test]
+    fn attaches_scripts_in_every_language() {
+        let bell = Target {
+            scene: "Bellway_01".to_owned(),
+            path: "Hornet_Core_bell_ball/Bell".to_owned(),
+        };
+        for language in [
+            None,
+            Some(Language::Lua),
+            Some(Language::Python),
+            Some(Language::Rust),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "attach-test-{:?}-{}",
+                language,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "//! My mod.\n\nuse toto::*;\n").unwrap();
+            let info = ModInfo {
+                script: language,
+                ..info()
+            };
+            let first = attach(&dir, &info, bell.clone(), "Bell").unwrap();
+            // A second script on another object of the same name gets its own file.
+            let second = attach(&dir, &info, target("Other/Bell"), "Bell").unwrap();
+            assert_ne!(first.path, second.path);
+            assert!(dir.join(&first.path).is_file());
+            assert_eq!(second.view.edits.len(), 2);
+            let code = |file: &str| fs::read_to_string(dir.join(FOLDER).join(file)).unwrap();
+            match language {
+                None => {
+                    assert_eq!(first.path, "Scripts/BellScript.cs");
+                    assert_eq!(second.path, "Scripts/BellScript2.cs");
+                    let script = fs::read_to_string(dir.join(&first.path)).unwrap();
+                    assert!(script.contains("namespace MyMod.Scripts;"));
+                    assert!(script.contains("public sealed class BellScript : MonoBehaviour"));
+                    let cs = code(CODE_FILE);
+                    assert!(
+                        cs.contains("When(\"Bellway_01\", \"Hornet_Core_bell_ball/Bell\", go => Attach<global::MyMod.Scripts.BellScript>(go));"),
+                        "{cs}"
+                    );
+                    assert!(cs.contains("private static void Attach<T>(GameObject go)"));
+                }
+                Some(Language::Lua) => {
+                    assert_eq!(first.path, "scripts/bell.lua");
+                    assert_eq!(second.path, "scripts/bell_2.lua");
+                    let lua = code(LUA_FILE);
+                    assert!(
+                        lua.contains("local script = require(\"scripts/bell\")"),
+                        "{lua}"
+                    );
+                    assert!(lua.contains(
+                        "when(\"Bellway_01\", \"Hornet_Core_bell_ball/Bell\", function(node)"
+                    ));
+                    assert!(lua.contains("script.process(node, class(\"Time\").deltaTime)"));
+                }
+                Some(Language::Python) => {
+                    assert_eq!(first.path, "scripts/bell.py");
+                    assert!(dir.join("scripts/__init__.py").is_file());
+                    let py = code(PYTHON_FILE);
+                    assert!(py.contains("from scripts import bell as _script_1"), "{py}");
+                    assert!(py.contains("@every(\"Bellway_01\", \"Hornet_Core_bell_ball/Bell\")"));
+                    assert!(py.contains("_script_1.process(node, _Time.deltaTime)"));
+                }
+                Some(Language::Rust) => {
+                    assert_eq!(first.path, "src/scripts/bell.rs");
+                    let list = fs::read_to_string(dir.join("src/scripts/mod.rs")).unwrap();
+                    assert!(list.contains("pub mod bell;") && list.contains("pub mod bell_2;"));
+                    let lib = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+                    assert_eq!(lib, "//! My mod.\n\nmod scripts;\n\nuse toto::*;\n");
+                    let rs = code(RUST_FILE);
+                    assert!(
+                        rs.contains("when_in(\"Bellway_01\", \"Hornet_Core_bell_ball/Bell\", |node| crate::scripts::bell::ready(node));"),
+                        "{rs}"
+                    );
+                    assert!(rs.contains("crate::scripts::bell::process(node, delta_time())"));
+                    assert!(rs.trim_end().ends_with('}'));
+                }
+            }
+            // Detaching (forgetting the change) keeps the file.
+            let view = forget(&dir, &info, 0).unwrap();
+            assert_eq!(view.edits.len(), 1);
+            assert!(dir.join(&first.path).is_file());
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

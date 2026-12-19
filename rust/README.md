@@ -157,7 +157,7 @@ Every method with that name is hooked (all its overloads). `"Class.new"` hooks i
 constructors, and a property's code is `"Class.get_Name"` and `"Class.set_Name"`. A hook
 doesn't run inside itself: if the hooked method runs again while its hook is running, it
 runs as it is. Find classes and methods with the launcher's suggestions (type
-`before("` and a few letters), the live editor's inspector, or a .NET decompiler.
+`before("` and a few letters) or the live editor's inspector.
 
 ## Settings, files and more
 

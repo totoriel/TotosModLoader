@@ -238,6 +238,18 @@ its own from the Create page.
   draws it (camera, sorting layer and order, distance) and reads each one's pixel there on
   the GPU, so see-through parts don't catch clicks; faint layers (fog, haze, soft shadows)
   come after what's clearly visible.
+- **Like Godot's editor.** Ctrl+Z / Ctrl+Shift+Z undo and redo every change (what's kept in
+  the mod follows); a changed property gets Godot's revert icon. In Local, once the view is
+  moved (scroll, drag, **Frame room**), the game's interface is shown in the room, inside the
+  game camera's frame, as Godot shows a CanvasLayer (`bridge/InterfaceView.cs`); **Back**
+  and **Game camera** return. Frames show what the game's camera and the player see. Physics
+  holds still once Local is in a room, so edits to things with physics stay put.
+- **Scripts.** Drag a node from the tree into the code editor for the code that finds it
+  (Ctrl while dropping: a variable). **Attach Script** makes a script for an object in the
+  mod's language (`ready` when it appears, `process` every frame; a MonoBehaviour for C#
+  mods), run on it by the LiveEdits code; Local doesn't run scripts, as Godot's editor
+  doesn't. The script icon on the game's own objects shows their scripts as an outline:
+  names your mod can hook, never their code.
 
 - **How it connects.** The launcher puts a small plugin (`bridge/`) into the profile when it
   starts the game for editing (**Test in game**, or **Start the game** in the live editor) and

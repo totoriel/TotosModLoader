@@ -27,7 +27,7 @@ use std::{
 };
 
 use leptos::{
-    ev::{KeyboardEvent, MouseEvent, PointerEvent, WheelEvent},
+    ev::{DragEvent, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent},
     html,
     prelude::*,
     task::spawn_local,
@@ -39,8 +39,9 @@ use crate::{
     components::plural,
     ipc::{
         self, ComponentRef, CopyState, Edit, EditsView, FrameHeader, GameCopy, GodotPart,
-        Inspected, LIVE_NOT_RUNNING, LOCAL_NOT_OPEN, LiveComponent, LiveFound, LiveHello,
-        LiveMember, LiveMoved, LiveNode, LiveScene, Room, SaveSlot, Target,
+        GodotScript, Inspected, LIVE_NOT_RUNNING, LOCAL_NOT_OPEN, LiveComponent, LiveFound,
+        LiveHello, LiveMember, LiveMoved, LiveNode, LiveScene, Room, SaveSlot, ScriptOutline,
+        Target,
     },
     pages::workspace::{Edge, recall, splitter},
     state::AppState,
@@ -116,6 +117,9 @@ enum Row {
         open: bool,
         /// Under the Interface group (the same object is also in its scene).
         interface: bool,
+        /// Where it is: its scene and path (as the game's code finds it).
+        scene: String,
+        path: String,
     },
     /// One of an object's components, shown as a child node (Godot style).
     Part {
@@ -165,6 +169,23 @@ struct CameraMove {
     zoom: f64,
     fx: f64,
     fy: f64,
+}
+
+/// A change made in the editor, for undo and redo: the copy it was made in, and whether it
+/// was kept in the mod.
+#[derive(Clone)]
+struct Step {
+    copy: GameCopy,
+    edit: Edit,
+    kept: bool,
+}
+
+/// The game's scripts on an object, as outlines (names only), while they're shown.
+#[derive(Clone, PartialEq)]
+struct OutlineView {
+    object: String,
+    /// Each script's name, and its outline once read.
+    scripts: Vec<(String, Option<Result<ScriptOutline, String>>)>,
 }
 
 /// Which component a change goes to.
@@ -348,60 +369,230 @@ pub fn describe(edit: &Edit) -> (String, String) {
             if *active { "Shown" } else { "Hidden" }.to_owned(),
         ),
         Edit::Create { element, name, .. } => (name.clone(), format!("New {element}")),
+        Edit::Attach { target, script, .. } => (
+            short_name(&target.path),
+            format!("Script attached: {script}"),
+        ),
     }
 }
 
-/// Puts the game back as it was before a change (if the game is running and the
-/// object is loaded). Best effort: the change is forgotten either way.
-pub async fn revert(edit: &Edit) -> Result<(), String> {
+/// The same change the other way round (what undoing it does).
+fn inverse(edit: &Edit) -> Edit {
+    let mut back = edit.clone();
+    match &mut back {
+        Edit::Set { value, before, .. } => std::mem::swap(value, before),
+        Edit::Enable {
+            enabled, before, ..
+        } => std::mem::swap(enabled, before),
+        Edit::Active { active, before, .. } => std::mem::swap(active, before),
+        Edit::Create { .. } | Edit::Attach { .. } => {}
+    }
+    back
+}
+
+/// Makes a change in a copy of the game, if its object is there (a new element's change
+/// deletes it: that's what taking it back means). Returns whether the object was there.
+async fn apply_change(copy: GameCopy, edit: &Edit) -> Result<bool, String> {
     let target = match edit {
-        Edit::Set { target, .. } | Edit::Enable { target, .. } | Edit::Active { target, .. } => {
-            target
-        }
+        Edit::Set { target, .. }
+        | Edit::Enable { target, .. }
+        | Edit::Active { target, .. }
+        | Edit::Attach { target, .. } => target,
         Edit::Create { made, .. } => made,
     };
-    let id: Option<i64> = ipc::live(
+    if let Edit::Attach { .. } = edit {
+        return Ok(true);
+    }
+    let id: Option<i64> = ipc::live_on(
+        copy,
         "resolve",
         json!({ "scene": target.scene, "path": target.path }),
     )
     .await?;
     let Some(id) = id else {
-        return Ok(());
+        return Ok(false);
     };
     match edit {
         Edit::Set {
             component,
             index,
             member,
-            before,
+            value,
             ..
         } => {
-            ipc::live::<Value>(
+            ipc::live_on::<Value>(
+                copy,
                 "set",
-                json!({ "id": id, "type": component, "index": index, "member": member, "value": before }),
+                json!({ "id": id, "type": component, "index": index, "member": member, "value": value }),
             )
             .await?;
         }
         Edit::Enable {
             component,
             index,
-            before,
+            enabled,
             ..
         } => {
-            ipc::live::<Value>(
+            ipc::live_on::<Value>(
+                copy,
                 "enable",
-                json!({ "id": id, "type": component, "index": index, "enabled": before }),
+                json!({ "id": id, "type": component, "index": index, "enabled": enabled }),
             )
             .await?;
         }
-        Edit::Active { before, .. } => {
-            ipc::live::<Value>("activate", json!({ "id": id, "active": before })).await?;
+        Edit::Active { active, .. } => {
+            ipc::live_on::<Value>(copy, "activate", json!({ "id": id, "active": active })).await?;
         }
         Edit::Create { .. } => {
-            ipc::live::<Value>("delete", json!({ "id": id })).await?;
+            ipc::live_on::<Value>(copy, "delete", json!({ "id": id })).await?;
+        }
+        Edit::Attach { .. } => {}
+    }
+    Ok(true)
+}
+
+/// Makes a new element again (redoing it), in its parent if that's there. Returns the
+/// change as made now.
+async fn recreate(copy: GameCopy, edit: &Edit) -> Result<Edit, String> {
+    let Edit::Create {
+        parent,
+        element,
+        name,
+        ..
+    } = edit
+    else {
+        return Err("Only new elements are made again.".to_owned());
+    };
+    let mut args = json!({ "kind": element, "name": name });
+    if let Some(parent) = parent {
+        let id: Option<i64> = ipc::live_on(
+            copy,
+            "resolve",
+            json!({ "scene": parent.scene, "path": parent.path }),
+        )
+        .await?;
+        args["parent"] = json!(id.ok_or("Its parent isn't in the game right now.")?);
+    }
+    let node: LiveNode = ipc::live_on(copy, "create", args).await?;
+    Ok(Edit::Create {
+        parent: parent.clone(),
+        element: element.clone(),
+        name: node.name.clone(),
+        made: Target {
+            scene: node.scene.clone().unwrap_or_default(),
+            path: node.path.clone().unwrap_or_default(),
+        },
+    })
+}
+
+/// Puts the game back as it was before a change (if the game is running and the
+/// object is loaded). Best effort: the change is forgotten either way.
+pub async fn revert(edit: &Edit) -> Result<(), String> {
+    apply_change(ipc::shown_copy(), &inverse(edit))
+        .await
+        .map(drop)
+}
+
+/// A name for a variable: "Hornet Needle (1)" → hornet_needle_1 (camel_case for C#).
+fn variable_name(name: &str, camel: bool) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut out = if camel {
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i == 0 {
+                    w.clone()
+                } else {
+                    let mut c = w.chars();
+                    c.next().map_or(String::new(), |f| {
+                        f.to_ascii_uppercase().to_string() + c.as_str()
+                    })
+                }
+            })
+            .collect::<String>()
+    } else {
+        words.join("_")
+    };
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert_str(0, if camel { "node" } else { "node_" });
+    }
+    out
+}
+
+/// A string literal for code: quotes, with backslashes and quotes escaped.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// What dropping a node into a script writes, in the mod's language: (the code that finds
+/// it, a variable holding it). Like Godot's drag (`$Path`) and Ctrl+drag (`@onready var`).
+fn node_code(language: Option<&str>, scene: &str, path: &str, name: &str) -> (String, String) {
+    match language {
+        Some("lua") => {
+            let find = format!("find({}, {})", quoted(scene), quoted(path));
+            let declaration = format!("local {} = {find}", variable_name(name, false));
+            (find, declaration)
+        }
+        Some("python") => {
+            let find = format!("find({}, {})", quoted(scene), quoted(path));
+            let declaration = format!("{} = {find}", variable_name(name, false));
+            (find, declaration)
+        }
+        Some("rust") => {
+            let find = format!("find_in({}, {})", quoted(scene), quoted(path));
+            let declaration = format!("let {} = {find};", variable_name(name, false));
+            (find, declaration)
+        }
+        Some(_) => {
+            // Unity's own finding, from the root (the active scenes' objects).
+            let plain = path.replace("\\/", "/").replace("\\#", "#");
+            let find = format!("GameObject.Find({})", quoted(&format!("/{plain}")));
+            let declaration = format!("var {} = {find};", variable_name(name, true));
+            (find, declaration)
+        }
+        None => {
+            let place = format!("{scene} · {path}");
+            (place.clone(), place)
         }
     }
-    Ok(())
+}
+
+/// Code that hooks one of the game's methods, in the mod's language.
+fn hook_code(language: Option<&str>, class: &str, method: &str, after: bool) -> String {
+    let name = format!("{class}.{method}");
+    match (language, after) {
+        (Some("lua"), false) => format!("before({}, function(self, args)\n\t\nend)", quoted(&name)),
+        (Some("lua"), true) => format!(
+            "after({}, function(self, args, result)\n\t\nend)",
+            quoted(&name)
+        ),
+        (Some("python"), false) => format!(
+            "@before({})\ndef before_{}(self, args):\n    pass",
+            quoted(&name),
+            variable_name(method, false)
+        ),
+        (Some("python"), true) => format!(
+            "@after({})\ndef after_{}(self, args, result):\n    pass",
+            quoted(&name),
+            variable_name(method, false)
+        ),
+        (Some("rust"), false) => format!("before({}, |hook| {{\n    \n}});", quoted(&name)),
+        (Some("rust"), true) => format!("after({}, |hook| {{\n    \n}});", quoted(&name)),
+        (Some(_), _) => {
+            let short = class.rsplit('.').next().unwrap_or(class);
+            format!(
+                "[HarmonyPatch(typeof({class}), {})]\ninternal static class {short}{method}Patch\n{{\n    private static void {}()\n    {{\n    }}\n}}",
+                quoted(method),
+                if after { "Postfix" } else { "Prefix" }
+            )
+        }
+        (None, _) => name,
+    }
 }
 
 // --- Godot's view of the game's objects ---
@@ -1254,6 +1445,8 @@ pub fn LiveEditor(
         picture: visible,
         start,
         start_label,
+        language: None,
+        open_file: None,
     });
     let tree_width = RwSignal::new(recall("live.tree", 260.0, 160.0, 640.0));
     let inspector_width = RwSignal::new(recall("live.inspector", 340.0, 240.0, 760.0));
@@ -1291,6 +1484,11 @@ pub struct LiveSetup {
     pub picture: Signal<bool>,
     pub start: Callback<()>,
     pub start_label: &'static str,
+    /// The mod's language ("csharp", "lua", "python", "rust"): what code dropping a node
+    /// into a script, or a hook from a script's outline, is written in.
+    pub language: Option<&'static str>,
+    /// Opens a file of the mod in the code editor (attached scripts).
+    pub open_file: Option<Callback<String>>,
 }
 
 /// The live editor in pieces, for a layout to place: the object tree, the game's rooms,
@@ -1314,6 +1512,8 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
         picture,
         start,
         start_label,
+        language,
+        open_file,
     } = setup;
     let state = AppState::get();
     let project = StoredValue::new(project);
@@ -1377,6 +1577,23 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
     let frame_when_in = StoredValue::new(None::<(String, Option<f64>)>);
     // Scenes whose tree was opened by itself once (the room being edited).
     let auto_opened = StoredValue::new(HashSet::<String>::new());
+    // Undo and redo: every change made here, in order (its copy, and whether it was kept).
+    let undo_stack = StoredValue::new(Vec::<Step>::new());
+    let redo_stack = StoredValue::new(Vec::<Step>::new());
+    let steps = RwSignal::new((0usize, 0usize));
+    let count_steps = move || {
+        steps.set((
+            undo_stack.with_value(Vec::len),
+            redo_stack.with_value(Vec::len),
+        ))
+    };
+    // Where the camera was before Frame room or Game camera (None: the game's own camera).
+    let camera_back = StoredValue::new(Vec::<Option<Vec<f64>>>::new());
+    let back_count = RwSignal::new(0usize);
+    // The player's camera last told to Local (to frame their view there).
+    let player_sent = StoredValue::new(None::<Vec<f64>>);
+    // A game script's outline (names only), while it's shown.
+    let outline = RwSignal::new(None::<OutlineView>);
     let camera_pending = StoredValue::new(None::<CameraMove>);
     let camera_busy = StoredValue::new(false);
 
@@ -1389,10 +1606,25 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
     // --- Keeping changes in the mod ---
     // Local changes always are; Remote ones only with "Keep in the mod".
     let record = move |edit: Edit| {
+        let copy = shown.get_untracked();
+        let kept = project.with_value(Option::is_some)
+            && (copy == GameCopy::Local || keep_remote.get_untracked());
+        undo_stack.update_value(|u| {
+            u.push(Step {
+                copy,
+                edit: edit.clone(),
+                kept,
+            });
+            if u.len() > 300 {
+                u.remove(0);
+            }
+        });
+        redo_stack.update_value(Vec::clear);
+        count_steps();
         let Some(id) = project.get_value() else {
             return;
         };
-        if shown.get_untracked() == GameCopy::Remote && !keep_remote.get_untracked() {
+        if !kept {
             return;
         }
         spawn_local(async move {
@@ -1604,6 +1836,67 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
             }
         })
     };
+    // Where the camera was, before Frame room or Game camera, for Back.
+    let remember_camera = move || {
+        let at = local_at.get_untracked();
+        if !at.gameplay {
+            return;
+        }
+        camera_back.update_value(|b| {
+            b.push(if at.free_camera {
+                at.camera.clone()
+            } else {
+                None
+            });
+            if b.len() > 50 {
+                b.remove(0);
+            }
+        });
+        back_count.set(camera_back.with_value(Vec::len));
+    };
+    let frame_view = move || {
+        remember_camera();
+        frame_room();
+    };
+    let camera_go_back = move || {
+        let mut popped = None;
+        camera_back.update_value(|b| popped = b.pop());
+        back_count.set(camera_back.with_value(Vec::len));
+        let Some(previous) = popped else {
+            return;
+        };
+        spawn_local(async move {
+            let result = match previous {
+                Some(c) if c.len() == 3 => {
+                    ipc::live_on::<Value>(
+                        GameCopy::Local,
+                        "view-place",
+                        json!({ "x": c[0], "y": c[1], "z": c[2] }),
+                    )
+                    .await
+                }
+                _ => {
+                    ipc::live_on::<Value>(GameCopy::Local, "view-camera", json!({ "reset": true }))
+                        .await
+                }
+            };
+            if let Err(e) = result {
+                state.notify(e, true);
+            }
+        });
+    };
+    // The game's own camera again (it follows the game, as when playing).
+    let game_camera = move || {
+        remember_camera();
+        spawn_local(async move {
+            if let Err(e) =
+                ipc::live_on::<Value>(GameCopy::Local, "view-camera", json!({ "reset": true }))
+                    .await
+            {
+                state.notify(e, true);
+            }
+        });
+    };
     // Once a room opened from Rooms is in (and the game has settled), the whole room is shown.
     let arrived = move |at: &CopyState| {
         let Some((room, since)) = frame_when_in.get_value() else {
@@ -1812,6 +2105,29 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                             if moved && shown.get_untracked() == GameCopy::Local {
                                 load_scenes();
                             }
+                            if moved {
+                                camera_back.set_value(Vec::new());
+                                back_count.set(0);
+                            }
+                        }
+                        // The player's view, framed in Local while they're in the same room.
+                        let here = local_at.with_untracked(|a| a.scene.clone());
+                        let wanted = s
+                            .player
+                            .as_ref()
+                            .filter(|p| p.gameplay && p.scene.is_some() && p.scene == here)
+                            .and_then(|p| p.camera.clone())
+                            .filter(|c| c.len() == 3);
+                        if s.local && wanted != player_sent.get_value() {
+                            player_sent.set_value(wanted.clone());
+                            let args = match &wanted {
+                                Some(c) => json!({ "x": c[0], "y": c[1], "z": c[2] }),
+                                None => json!({}),
+                            };
+                            spawn_local(async move {
+                                let _ = ipc::live_on::<Value>(GameCopy::Local, "view-player", args)
+                                    .await;
+                            });
                         }
                         if !s.local {
                             let now = js_sys::Date::now();
@@ -2166,6 +2482,284 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
             }
         });
     };
+
+    // --- Undo and redo ---
+    // A step made again backwards (undo) or forwards (redo), in the copy it was made in; what
+    // the mod keeps follows.
+    let replay = move |step: Step, backwards: bool| {
+        spawn_local(async move {
+            let outcome: Result<Option<Edit>, String> = match (&step.edit, backwards) {
+                (Edit::Create { .. }, false) => recreate(step.copy, &step.edit).await.map(Some),
+                // Taking a new element back deletes it.
+                (Edit::Create { .. }, true) => {
+                    apply_change(step.copy, &step.edit).await.map(|_| None)
+                }
+                _ => {
+                    let edit = if backwards {
+                        inverse(&step.edit)
+                    } else {
+                        step.edit.clone()
+                    };
+                    match apply_change(step.copy, &edit).await {
+                        Ok(true) => Ok(Some(edit)),
+                        Ok(false) => {
+                            Err("its object isn't in the game right now (another room?)."
+                                .to_owned())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match outcome {
+                Ok(done) => {
+                    if step.kept
+                        && let Some(id) = project.get_value()
+                    {
+                        let view = match (&step.edit, backwards, done) {
+                            (Edit::Create { made, .. }, true, _) => {
+                                Some(ipc::live_forget_object(&id, made).await)
+                            }
+                            (_, _, Some(edit)) => Some(ipc::live_record(&id, &edit).await),
+                            _ => None,
+                        };
+                        match view {
+                            Some(Ok(view)) => edits.set(view),
+                            Some(Err(e)) => state.notify(e, true),
+                            None => {}
+                        }
+                    }
+                    if shown.get_untracked() == step.copy {
+                        load_scenes();
+                        if let Some(id) = selected.get_untracked() {
+                            inspect(id, false);
+                        }
+                    }
+                }
+                Err(e) => state.notify(
+                    format!("Couldn't {}: {e}", if backwards { "undo" } else { "redo" }),
+                    true,
+                ),
+            }
+        });
+    };
+    let undo = move || {
+        let mut popped = None;
+        undo_stack.update_value(|u| popped = u.pop());
+        let Some(step) = popped else {
+            return;
+        };
+        redo_stack.update_value(|r| r.push(step.clone()));
+        count_steps();
+        replay(step, true);
+    };
+    let redo = move || {
+        let mut popped = None;
+        redo_stack.update_value(|r| popped = r.pop());
+        let Some(step) = popped else {
+            return;
+        };
+        undo_stack.update_value(|u| u.push(step.clone()));
+        count_steps();
+        replay(step, false);
+    };
+    let step_title = move |redoing: bool| {
+        steps.track();
+        let stack = if redoing { redo_stack } else { undo_stack };
+        stack
+            .with_value(|s| s.last().map(|step| describe(&step.edit)))
+            .map_or_else(
+                || {
+                    if redoing {
+                        "Nothing to redo"
+                    } else {
+                        "Nothing to undo"
+                    }
+                    .to_owned()
+                },
+                |(object, what)| {
+                    format!(
+                        "{} {object}: {what} ({})",
+                        if redoing { "Redo" } else { "Undo" },
+                        if redoing { "Ctrl+Shift+Z" } else { "Ctrl+Z" }
+                    )
+                },
+            )
+    };
+    // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, where the live editor is in use (never while typing,
+    // nor in the code editor: they have their own undo).
+    let keys = window_event_listener(leptos::ev::keydown, move |ev| {
+        if !active.get_untracked() || !(ev.ctrl_key() || ev.meta_key()) || ev.alt_key() {
+            return;
+        }
+        let redoing = match ev.key().to_lowercase().as_str() {
+            "z" => ev.shift_key(),
+            "y" => true,
+            _ => return,
+        };
+        let focused = document().active_element();
+        if let Some(el) = &focused {
+            let tag = el.tag_name();
+            if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                || el.closest(".cm-editor").ok().flatten().is_some()
+            {
+                return;
+            }
+        }
+        let in_editor = focused
+            .and_then(|el| el.closest(".live-tree, .live-inspector").ok().flatten())
+            .is_some();
+        if !picture.get_untracked() && !in_editor {
+            return;
+        }
+        ev.prevent_default();
+        if redoing {
+            redo();
+        } else {
+            undo();
+        }
+    });
+    on_cleanup(move || keys.remove());
+
+    // The original value of what's changed on an object (the mod's kept changes know the
+    // game's own; then this session's first change), for the inspector's revert icons.
+    let originals_for = move |info: &Inspected| -> HashMap<(String, u32, String), Value> {
+        let here = target_of(info);
+        let copy = shown.get_untracked();
+        let mut map = HashMap::new();
+        steps.track();
+        undo_stack.with_value(|u| {
+            for step in u.iter().filter(|s| s.copy == copy) {
+                if let Edit::Set {
+                    target,
+                    component,
+                    index,
+                    member,
+                    before,
+                    ..
+                } = &step.edit
+                    && *target == here
+                {
+                    map.entry((component.clone(), *index, member.clone()))
+                        .or_insert_with(|| before.clone());
+                }
+            }
+        });
+        edits.with(|v| {
+            for e in &v.edits {
+                if let Edit::Set {
+                    target,
+                    component,
+                    index,
+                    member,
+                    before,
+                    ..
+                } = e
+                    && *target == here
+                {
+                    map.insert((component.clone(), *index, member.clone()), before.clone());
+                }
+            }
+        });
+        map
+    };
+
+    // --- Scripts: attached ones (the mod's), and the game's (as outlines) ---
+    let attach_script = move || {
+        let (Some(id), Some(info)) = (project.get_value(), inspected.get_untracked()) else {
+            state.notify("Select a node first, in the tree or the picture.", true);
+            return;
+        };
+        spawn_local(async move {
+            match ipc::live_attach(&id, &target_of(&info), &info.name).await {
+                Ok(done) => {
+                    edits.set(done.view);
+                    state.notify(
+                        format!(
+                            "Attached {} to {}. It runs on it in the game (Test in game); Local shows the game without your mod's code, as Godot's editor doesn't run scripts.",
+                            done.path, info.name
+                        ),
+                        false,
+                    );
+                    if let Some(open) = open_file {
+                        open.run(done.path);
+                    }
+                }
+                Err(e) => state.notify(e, true),
+            }
+        });
+    };
+    let detach_script = move |index: usize| {
+        let Some(id) = project.get_value() else {
+            return;
+        };
+        spawn_local(async move {
+            match ipc::live_forget(&id, index).await {
+                Ok(view) => edits.set(view),
+                Err(e) => state.notify(e, true),
+            }
+        });
+    };
+    let show_outline = move |id: i64, object: String, scripts: Vec<GodotScript>| {
+        outline.set(Some(OutlineView {
+            object,
+            scripts: scripts.iter().map(|s| (s.name.clone(), None)).collect(),
+        }));
+        for (n, script) in scripts.into_iter().enumerate() {
+            spawn_local(async move {
+                let result = ipc::live::<ScriptOutline>(
+                    "script-outline",
+                    json!({ "id": id, "type": script.full, "index": script.index }),
+                )
+                .await;
+                outline.update(|o| {
+                    if let Some(o) = o
+                        && let Some(slot) = o.scripts.get_mut(n)
+                    {
+                        slot.1 = Some(result);
+                    }
+                });
+            });
+        }
+    };
+    // The script icon in the tree: the attached script's file, else the game's scripts.
+    let open_script = move |id: i64, object: String, here: Target, scripts: Vec<GodotScript>| {
+        let attached = edits.with_untracked(|v| {
+            v.edits.iter().find_map(|e| match e {
+                Edit::Attach { target, script, .. } if *target == here => Some(script.clone()),
+                _ => None,
+            })
+        });
+        if let (Some(path), Some(open)) = (attached, open_file) {
+            open.run(path);
+            return;
+        }
+        if !scripts.is_empty() {
+            show_outline(id, object, scripts);
+        }
+    };
+    let copy_hook = move |class: String, method: String, after: bool| {
+        let code = hook_code(language, &class, &method, after);
+        spawn_local(async move {
+            match ipc::copy_text(&code).await {
+                Ok(()) => state.notify("Hook copied: paste it into your script.", false),
+                Err(e) => state.notify(e, true),
+            }
+        })
+    };
+    // Objects with a script of the mod attached (the tree shows a script icon on them).
+    let attached_at = Memo::new(move |_| {
+        edits.with(|v| {
+            v.edits
+                .iter()
+                .filter_map(|e| match e {
+                    Edit::Attach { target, .. } => {
+                        Some((target.scene.clone(), target.path.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<HashSet<_>>()
+        })
+    });
 
     // --- Asset picker (sprites, fonts…) ---
     let load_assets = move || {
@@ -2568,9 +3162,25 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
 
     // --- Tree rows ---
     let rows = Memo::new(move |_| {
+        /// A node's segment of a path: its name escaped, and "#n" when siblings share it.
+        fn segment(node: &LiveNode, siblings: &[LiveNode]) -> String {
+            let name = node
+                .name
+                .replace('\\', "\\\\")
+                .replace('/', "\\/")
+                .replace('#', "\\#");
+            let same: Vec<&LiveNode> = siblings.iter().filter(|s| s.name == node.name).collect();
+            match same.iter().position(|s| s.id == node.id) {
+                Some(n) if same.len() > 1 => format!("{name}#{n}"),
+                _ => name,
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
         fn push(
             out: &mut Vec<Row>,
             node: &LiveNode,
+            scene: &str,
+            path: String,
             depth: usize,
             interface: bool,
             open: &HashSet<i64>,
@@ -2582,6 +3192,8 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                 depth,
                 open: is_open,
                 interface,
+                scene: scene.to_owned(),
+                path: path.clone(),
             });
             if !is_open {
                 return;
@@ -2597,7 +3209,17 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
             }
             if let Some(list) = kids.get(&node.id) {
                 for child in list {
-                    push(out, child, depth + 1, interface, open, kids);
+                    let child_path = format!("{path}/{}", segment(child, list));
+                    push(
+                        out,
+                        child,
+                        scene,
+                        child_path,
+                        depth + 1,
+                        interface,
+                        open,
+                        kids,
+                    );
                 }
             }
         }
@@ -2622,7 +3244,21 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                     });
                     if is_open {
                         for root in &scene.roots {
-                            push(&mut out, root, 0, scene.interface, &open, kids);
+                            // The Interface group's canvases say where they are themselves.
+                            let (in_scene, path) = match (&root.scene, &root.path) {
+                                (Some(s), Some(p)) => (s.clone(), p.clone()),
+                                _ => (scene.name.clone(), segment(root, &scene.roots)),
+                            };
+                            push(
+                                &mut out,
+                                root,
+                                &in_scene,
+                                path,
+                                0,
+                                scene.interface,
+                                &open,
+                                kids,
+                            );
                         }
                     }
                 }
@@ -2643,8 +3279,10 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
             open,
             depth,
             interface,
+            scene,
+            path,
         } => format!(
-            "n{interface}:{}:{}:{}:{}:{}:{}:{}:{}:{depth}",
+            "n{interface}:{scene}:{path}:{}:{}:{}:{}:{}:{}:{}:{}:{depth}",
             node.id,
             node.name,
             node.active,
@@ -2949,74 +3587,92 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
         }
     };
 
-    let component_view = move |c: LiveComponent, name: Option<String>| {
-        let key = StoredValue::new(format!("{}#{}", c.full, c.index));
-        let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
-        let slot = Slot {
-            full: c.full.clone(),
-            index: c.index,
-            public: c.public,
+    let component_view =
+        move |c: LiveComponent,
+              name: Option<String>,
+              originals: HashMap<(String, u32, String), Value>| {
+            let key = StoredValue::new(format!("{}#{}", c.full, c.index));
+            let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
+            let slot = Slot {
+                full: c.full.clone(),
+                index: c.index,
+                public: c.public,
+            };
+            let enable_slot = slot.clone();
+            let base = name.unwrap_or_else(|| c.type_name.clone());
+            let title = if c.index > 0 {
+                format!("{base} ({})", c.index + 1)
+            } else {
+                base
+            };
+            let members = c.members.clone();
+            let empty = members.is_empty();
+            view! {
+                <section class="insp-comp">
+                    <header
+                        class="insp-comp-head"
+                        title=c.full.clone()
+                        on:click=move |_| folded.update(|f| {
+                            let k = key.get_value();
+                            if !f.remove(&k) {
+                                f.insert(k);
+                            }
+                        })
+                    >
+                        <span class="insp-arrow">{move || arrow(!is_folded())}</span>
+                        {c.enabled.map(|on| {
+                            let slot = enable_slot.clone();
+                            view! {
+                                <input
+                                    type="checkbox"
+                                    class="insp-check"
+                                    title="Switch this component on or off"
+                                    prop:checked=on
+                                    on:click=|ev| ev.stop_propagation()
+                                    on:change=move |ev| set_enabled(slot.clone(), event_target_checked(&ev), on)
+                                />
+                            }
+                        })}
+                        <span class="insp-comp-name">{title}</span>
+                    </header>
+                    <Show when=move || !is_folded()>
+                        {if empty {
+                            view! { <p class="insp-none">"Nothing to edit here."</p> }.into_any()
+                        } else {
+                            members
+                                .iter()
+                                .map(|m| {
+                                    let label = pretty(&m.name);
+                                    let tip = format!("{} ({}){}", m.name, m.type_name, if m.public { "" } else { " · private" });
+                                    let original = originals
+                                        .get(&(slot.full.clone(), slot.index, m.name.clone()))
+                                        .cloned()
+                                        .filter(|o| *o != m.value);
+                                    let (back_slot, member) = (slot.clone(), m.clone());
+                                    let changed = original.is_some();
+                                    view! {
+                                        <div class="insp-row" class:readonly=m.readonly class:changed=changed>
+                                            <span class="insp-label" title=tip>{label}</span>
+                                            <div class="insp-value">{member_editor(slot.clone(), m.clone(), Take::All)}</div>
+                                            {original.map(|o| view! {
+                                                <button
+                                                    class="gd-revert"
+                                                    title=format!("Back to the game's value: {}", value_text(&o))
+                                                    on:click=move |_| set_member(back_slot.clone(), member.clone(), o.clone())
+                                                >
+                                                    {icon("Reload")}
+                                                </button>
+                                            })}
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                                .into_any()
+                        }}
+                    </Show>
+                </section>
+            }
         };
-        let enable_slot = slot.clone();
-        let base = name.unwrap_or_else(|| c.type_name.clone());
-        let title = if c.index > 0 {
-            format!("{base} ({})", c.index + 1)
-        } else {
-            base
-        };
-        let members = c.members.clone();
-        let empty = members.is_empty();
-        view! {
-            <section class="insp-comp">
-                <header
-                    class="insp-comp-head"
-                    title=c.full.clone()
-                    on:click=move |_| folded.update(|f| {
-                        let k = key.get_value();
-                        if !f.remove(&k) {
-                            f.insert(k);
-                        }
-                    })
-                >
-                    <span class="insp-arrow">{move || arrow(!is_folded())}</span>
-                    {c.enabled.map(|on| {
-                        let slot = enable_slot.clone();
-                        view! {
-                            <input
-                                type="checkbox"
-                                class="insp-check"
-                                title="Switch this component on or off"
-                                prop:checked=on
-                                on:click=|ev| ev.stop_propagation()
-                                on:change=move |ev| set_enabled(slot.clone(), event_target_checked(&ev), on)
-                            />
-                        }
-                    })}
-                    <span class="insp-comp-name">{title}</span>
-                </header>
-                <Show when=move || !is_folded()>
-                    {if empty {
-                        view! { <p class="insp-none">"Nothing to edit here."</p> }.into_any()
-                    } else {
-                        members
-                            .iter()
-                            .map(|m| {
-                                let label = pretty(&m.name);
-                                let tip = format!("{} ({}){}", m.name, m.type_name, if m.public { "" } else { " · private" });
-                                view! {
-                                    <div class="insp-row" class:readonly=m.readonly>
-                                        <span class="insp-label" title=tip>{label}</span>
-                                        <div class="insp-value">{member_editor(slot.clone(), m.clone(), Take::All)}</div>
-                                    </div>
-                                }
-                            })
-                            .collect_view()
-                            .into_any()
-                    }}
-                </Show>
-            </section>
-        }
-    };
 
     let profile_name = move || profile.get();
     let has_project = project.with_value(Option::is_some);
@@ -3084,6 +3740,16 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
             <aside class="live-tree">
                 <div class="dock-head">
                     <span>"Scene"</span>
+                    {has_project.then(|| view! {
+                        <button
+                            class="icon-button gd-attach"
+                            title="Attach a new script to the selected node"
+                            disabled=move || selected.get().is_none()
+                            on:click=move |_| attach_script()
+                        >
+                            {icon("ScriptCreate")}
+                        </button>
+                    })}
                     <div class="segmented copy-switch" role="tablist" aria-label="Which copy of the game">
                         <button
                             role="tab"
@@ -3202,8 +3868,26 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                         }
                                             .into_any()
                                     }
-                                    Row::Node { node, depth, open, .. } => {
+                                    Row::Node { node, depth, open, scene, path, .. } => {
                                         let id = node.id;
+                                        let key = (scene.clone(), path.clone());
+                                        let here = Target { scene: scene.clone(), path: path.clone() };
+                                        let script_list = node.godot.scripts.clone();
+                                        let object = node.name.clone();
+                                        let drag = {
+                                            let (scene, path, name) = (scene.clone(), path.clone(), node.name.clone());
+                                            move |ev: DragEvent| {
+                                                let (find, declaration) = node_code(language, &scene, &path, &name);
+                                                if let Some(data) = ev.data_transfer() {
+                                                    let _ = data.set_data("text/plain", &find);
+                                                    let _ = data.set_data(
+                                                        "application/x-toto-node",
+                                                        &json!({ "find": find, "declaration": declaration }).to_string(),
+                                                    );
+                                                    data.set_effect_allowed("copy");
+                                                }
+                                            }
+                                        };
                                         let shown_now = node.active;
                                         let godot = node.godot.clone();
                                         let has_kids = node.kids > 0 || !godot.parts.is_empty();
@@ -3215,7 +3899,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                         let title = match place {
                                             Some(place) => format!("{} ({type_name}) · {place}", node.name),
                                             None => format!("{} ({type_name})", node.name),
-                                        };
+                                        } + " · drag it into a script to find it in code (Ctrl while dropping: a variable)";
                                         let scripts = godot.scripts.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
                                         view! {
                                             <div
@@ -3225,6 +3909,8 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                                 data-id=id.to_string()
                                                 title=title
                                                 style:padding-left=format!("{}px", 8 + depth * 14)
+                                                draggable="true"
+                                                on:dragstart=drag
                                                 on:click=move |_| select(Some(id), false)
                                             >
                                                 <span
@@ -3240,9 +3926,30 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                                 {icon(godot_icon(&godot.type_name))}
                                                 <span class="live-name">{node.name.clone()}</span>
                                                 {node.made.then(|| view! { <span class="live-made" title="Added in the editor">"new"</span> })}
-                                                {(!scripts.is_empty()).then(|| view! {
-                                                    <span class="gd-script" title=format!("Script: {}", scripts.join(", "))>{icon("Script")}</span>
-                                                })}
+                                                {move || {
+                                                    let attached = attached_at.with(|a| a.contains(&key));
+                                                    (attached || !scripts.is_empty()).then(|| {
+                                                        let (object, here, list) = (object.clone(), here.clone(), script_list.clone());
+                                                        let tip = if attached {
+                                                            "Your script: click to open it".to_owned()
+                                                        } else {
+                                                            format!("The game's script: {} (click for its outline)", scripts.join(", "))
+                                                        };
+                                                        view! {
+                                                            <button
+                                                                class="gd-script"
+                                                                class:mine=attached
+                                                                title=tip
+                                                                on:click=move |ev| {
+                                                                    ev.stop_propagation();
+                                                                    open_script(id, object.clone(), here.clone(), list.clone());
+                                                                }
+                                                            >
+                                                                {icon("Script")}
+                                                            </button>
+                                                        }
+                                                    })
+                                                }}
                                                 <button
                                                     class="live-eye"
                                                     class:off=!shown_now
@@ -3348,7 +4055,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                         let here = local_at.with(|a| a.scene.clone());
                         // Rooms with changes kept in the mod.
                         let changed: HashSet<String> = edits.with(|v| v.edits.iter().map(|e| match e {
-                            Edit::Set { target, .. } | Edit::Enable { target, .. } | Edit::Active { target, .. } => target.scene.clone(),
+                            Edit::Set { target, .. } | Edit::Enable { target, .. } | Edit::Active { target, .. } | Edit::Attach { target, .. } => target.scene.clone(),
                             Edit::Create { made, .. } => made.scene.clone(),
                         }).collect());
                         let mut zones: Vec<(String, Vec<Room>)> = Vec::new();
@@ -3430,6 +4137,24 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                             "Move"
                         </button>
                     </div>
+                    <div class="tool-pair">
+                        <button
+                            class="icon-tool"
+                            title=move || step_title(false)
+                            disabled=move || steps.get().0 == 0
+                            on:click=move |_| undo()
+                        >
+                            {icon("UndoRedo")}
+                        </button>
+                        <button
+                            class="icon-tool flip"
+                            title=move || step_title(true)
+                            disabled=move || steps.get().1 == 0
+                            on:click=move |_| redo()
+                        >
+                            {icon("UndoRedo")}
+                        </button>
+                    </div>
                     <select
                         class="select tiny"
                         title="Game speed"
@@ -3480,9 +4205,27 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                         <button
                             class="button small"
                             title="Show the whole room (F)"
-                            on:click=move |_| frame_room()
+                            on:click=move |_| frame_view()
                         >
                             "Frame room"
+                        </button>
+                        <button
+                            class="button small with-icon"
+                            title="Back to where the camera was before (Frame room, Game camera)"
+                            disabled=move || back_count.get() == 0
+                            on:click=move |_| camera_go_back()
+                        >
+                            {icon("Back")}
+                            "Back"
+                        </button>
+                        <button
+                            class="button small with-icon"
+                            title="The game's own camera again: it follows the game, as when playing"
+                            disabled=move || !local_at.with(|a| a.free_camera)
+                            on:click=move |_| game_camera()
+                        >
+                            {icon("Camera2D")}
+                            "Game camera"
                         </button>
                         <Show when=move || remote.with(Option::is_some)>
                             <button
@@ -3518,6 +4261,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                             Some(match going {
                                 Some(scene) => format!("Local · opening {scene}…"),
                                 None if !at.gameplay => "Local · title screen (open a room in Rooms)".to_owned(),
+                                None if at.physics_paused => format!("Local · {here} · physics paused"),
                                 None => format!("Local · {here}"),
                             })
                         } else {
@@ -3562,7 +4306,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                 </Show>
                 <section class="live-view" node_ref=view_box tabindex="-1" on:keydown=move |ev: KeyboardEvent| {
                     if ev.key() == "f" && !ev.ctrl_key() && is_local() && local_on.get_untracked() {
-                        frame_room();
+                        frame_view();
                     }
                 }>
                     {move || (is_local() && !local_on.get()).then(|| match opening.get() {
@@ -3641,6 +4385,31 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                     }
                                 })
                             }}
+                            // What the game's camera shows (while the view is moved) and what the
+                            // player sees, framed like Godot's Camera2D.
+                            {move || {
+                                let scale = fit.get()?.2;
+                                let (game, player) = frame.with(|f| {
+                                    f.as_ref().map(|f| (f.header.game_view.clone(), f.header.player_view.clone()))
+                                })?;
+                                let framed = |r: Option<Vec<f64>>, class: &'static str, label: &'static str| {
+                                    r.filter(|r| r.len() == 4).map(|r| view! {
+                                        <div
+                                            class=format!("cam-frame {class}")
+                                            style:left=format!("{}px", r[0] * scale)
+                                            style:top=format!("{}px", r[1] * scale)
+                                            style:width=format!("{}px", (r[2] * scale).max(2.0))
+                                            style:height=format!("{}px", (r[3] * scale).max(2.0))
+                                        >
+                                            <span class="cam-label">{label}</span>
+                                        </div>
+                                    })
+                                };
+                                Some(view! {
+                                    {framed(game, "game", "Game camera")}
+                                    {framed(player, "player", "Player")}
+                                })
+                            }}
                             // The outline of what's hovered in the right-click list
                             {move || {
                                 let id = hovered.get()?;
@@ -3676,55 +4445,75 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
     .into_any();
 
     // A Godot class's section of the inspector; `visible` adds CanvasItem's Visible.
-    let section_view = move |section: GodotSection, visible: Option<(bool, Callback<bool>)>| {
-        let key = StoredValue::new(format!("gd:{}", section.class));
-        let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
-        let class = section.class;
-        let mut groups = section.groups;
-        if visible.is_some() && !groups.iter().any(|(g, _)| *g == "Visibility") {
-            groups.push(("Visibility", Vec::new()));
-        }
-        let groups = StoredValue::new(groups);
-        view! {
-            <section class="gd-class">
-                <header class="gd-class-head" on:click=move |_| folded.update(|f| {
-                    let k = key.get_value();
-                    if !f.remove(&k) {
-                        f.insert(k);
-                    }
-                })>
-                    <span class="insp-arrow">{move || arrow(!is_folded())}</span>
-                    {icon(godot_icon(class))}
-                    <span>{class}</span>
-                </header>
-                <Show when=move || !is_folded()>
-                    {groups.get_value().into_iter().map(|(group, rows)| {
-                        // Godot's CanvasItem › Visibility › Visible, for the node (or part) itself.
-                        let visible_row = (group == "Visibility").then_some(visible).flatten().map(|(on, set)| view! {
-                            <div class="insp-row">
-                                <span class="insp-label" title="Shown in the game">"Visible"</span>
-                                <div class="insp-value">
-                                    <input type="checkbox" class="insp-check" prop:checked=on on:change=move |ev| set.run(event_target_checked(&ev))/>
-                                </div>
-                            </div>
-                        });
-                        view! {
-                            <div class="gd-group">
-                                {(!group.is_empty()).then(|| view! { <p class="gd-group-name">{group}</p> })}
-                                {visible_row}
-                                {rows.into_iter().map(|r| view! {
-                                    <div class="insp-row" class:readonly=r.member.readonly>
-                                        <span class="insp-label" title=format!("{} ({})", r.member.name, r.slot.full)>{r.label}</span>
-                                        <div class="insp-value">{member_editor(r.slot.clone(), r.member.clone(), r.take)}</div>
-                                    </div>
-                                }).collect_view()}
-                            </div>
+    let section_view =
+        move |section: GodotSection,
+              visible: Option<(bool, Callback<bool>)>,
+              originals: HashMap<(String, u32, String), Value>| {
+            let originals = StoredValue::new(originals);
+            let key = StoredValue::new(format!("gd:{}", section.class));
+            let is_folded = move || key.with_value(|k| folded.with(|f| f.contains(k)));
+            let class = section.class;
+            let mut groups = section.groups;
+            if visible.is_some() && !groups.iter().any(|(g, _)| *g == "Visibility") {
+                groups.push(("Visibility", Vec::new()));
+            }
+            let groups = StoredValue::new(groups);
+            view! {
+                <section class="gd-class">
+                    <header class="gd-class-head" on:click=move |_| folded.update(|f| {
+                        let k = key.get_value();
+                        if !f.remove(&k) {
+                            f.insert(k);
                         }
-                    }).collect_view()}
-                </Show>
-            </section>
-        }
-    };
+                    })>
+                        <span class="insp-arrow">{move || arrow(!is_folded())}</span>
+                        {icon(godot_icon(class))}
+                        <span>{class}</span>
+                    </header>
+                    <Show when=move || !is_folded()>
+                        {groups.get_value().into_iter().map(|(group, rows)| {
+                            // Godot's CanvasItem › Visibility › Visible, for the node (or part) itself.
+                            let visible_row = (group == "Visibility").then_some(visible).flatten().map(|(on, set)| view! {
+                                <div class="insp-row">
+                                    <span class="insp-label" title="Shown in the game">"Visible"</span>
+                                    <div class="insp-value">
+                                        <input type="checkbox" class="insp-check" prop:checked=on on:change=move |ev| set.run(event_target_checked(&ev))/>
+                                    </div>
+                                </div>
+                            });
+                            view! {
+                                <div class="gd-group">
+                                    {(!group.is_empty()).then(|| view! { <p class="gd-group-name">{group}</p> })}
+                                    {visible_row}
+                                    {rows.into_iter().map(|r| {
+                                        let original = originals.with_value(|o| {
+                                            o.get(&(r.slot.full.clone(), r.slot.index, r.member.name.clone())).cloned()
+                                        }).filter(|o| *o != r.member.value);
+                                        let (slot, member) = (r.slot.clone(), r.member.clone());
+                                        let changed = original.is_some();
+                                        view! {
+                                            <div class="insp-row" class:readonly=r.member.readonly class:changed=changed>
+                                                <span class="insp-label" title=format!("{} ({})", r.member.name, r.slot.full)>{r.label}</span>
+                                                <div class="insp-value">{member_editor(r.slot.clone(), r.member.clone(), r.take)}</div>
+                                                {original.map(|o| view! {
+                                                    <button
+                                                        class="gd-revert"
+                                                        title=format!("Back to the game's value: {}", value_text(&o))
+                                                        on:click=move |_| set_member(slot.clone(), member.clone(), o.clone())
+                                                    >
+                                                        {icon("Reload")}
+                                                    </button>
+                                                })}
+                                            </div>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            }
+                        }).collect_view()}
+                    </Show>
+                </section>
+            }
+        };
 
     let inspector = view! {
             <aside class="live-inspector">
@@ -3749,6 +4538,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                             if info.godot.type_name.is_empty() { "Node".to_owned() } else { info.godot.type_name.clone() }
                         });
                         let mut sections = godot_sections(&info, part.as_ref());
+                        let originals = originals_for(&info);
                         // Visible: the object shown or hidden; for a part, the component on or off.
                         let visible: Option<(bool, Callback<bool>)> = match &part_component {
                             Some(c) => c.enabled.map(|on| {
@@ -3816,13 +4606,82 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                             </div>
                             {sections.into_iter().map(|s| {
                                 let vis = if s.class == "CanvasItem" { visible } else { None };
-                                section_view(s, vis)
+                                section_view(s, vis, originals.clone())
                             }).collect_view()}
                             {scripts.into_iter().map(|(c, name)| view! {
                                 <div class="gd-script-section">
-                                    {component_view(c, Some(format!("Script · {name}")))}
+                                    {component_view(c, Some(format!("Script · {name}")), originals.clone())}
                                 </div>
                             }).collect_view()}
+                            // Script: the mod's scripts attached here, the game's, and Attach.
+                            {part.is_none().then(|| {
+                                let here = target_of(&info);
+                                let mine: Vec<(usize, String)> = edits.with(|v| {
+                                    v.edits.iter().enumerate().filter_map(|(i, e)| match e {
+                                        Edit::Attach { target, script, .. } if *target == here => Some((i, script.clone())),
+                                        _ => None,
+                                    }).collect()
+                                });
+                                let game_scripts = info.godot.scripts.clone();
+                                let (object, outline_list) = (info.name.clone(), info.godot.scripts.clone());
+                                view! {
+                                    <section class="gd-class gd-script-box">
+                                        <header class="gd-class-head still">
+                                            {icon("Script")}
+                                            <span>"Script"</span>
+                                        </header>
+                                        <div class="gd-group">
+                                            {mine.into_iter().map(|(index, path)| {
+                                                let open_path = path.clone();
+                                                view! {
+                                                    <div class="insp-row script-row">
+                                                        <button
+                                                            class="link-row inline"
+                                                            title="Open it in the code editor"
+                                                            disabled=open_file.is_none()
+                                                            on:click=move |_| {
+                                                                if let Some(open) = open_file {
+                                                                    open.run(open_path.clone());
+                                                                }
+                                                            }
+                                                        >
+                                                            {path}
+                                                        </button>
+                                                        <button
+                                                            class="icon-button"
+                                                            title="Detach it (the file stays in your mod)"
+                                                            on:click=move |_| detach_script(index)
+                                                        >
+                                                            {icon("ScriptRemove")}
+                                                        </button>
+                                                    </div>
+                                                }
+                                            }).collect_view()}
+                                            {(!game_scripts.is_empty()).then(|| {
+                                                let names = game_scripts.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ");
+                                                view! {
+                                                    <div class="insp-row script-row">
+                                                        <span class="insp-text" title="The game's own scripts (their code isn't shown)">{names}</span>
+                                                        <button
+                                                            class="button small"
+                                                            title="Their methods, to hook from your mod"
+                                                            on:click=move |_| show_outline(id, object.clone(), outline_list.clone())
+                                                        >
+                                                            "Outline"
+                                                        </button>
+                                                    </div>
+                                                }
+                                            })}
+                                            {has_project.then(|| view! {
+                                                <button class="button small with-icon attach-new" on:click=move |_| attach_script()>
+                                                    {icon("ScriptCreate")}
+                                                    "Attach a new script"
+                                                </button>
+                                            })}
+                                        </div>
+                                    </section>
+                                }
+                            })}
                             <details class="gd-unity">
                                 <summary>"Unity details"</summary>
                                 <div class="insp-meta">
@@ -3832,7 +4691,7 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                                         "Show private fields"
                                     </label>
                                 </div>
-                                {details.into_iter().map(|c| component_view(c, None)).collect_view()}
+                                {details.into_iter().map(|c| component_view(c, None, originals.clone())).collect_view()}
                             </details>
                         }
                             .into_any()
@@ -3940,6 +4799,60 @@ pub fn live_parts(setup: LiveSetup) -> LiveParts {
                 }
             })}
 
+            // A game script's outline: names only (its code isn't shown), with hooks to copy.
+            {move || outline.get().map(|o| view! {
+                <div class="dialog-backdrop" on:click=move |_| outline.set(None)>
+                    <div class="dialog card outline-dialog" on:click=|ev| ev.stop_propagation()>
+                        <h2>{format!("Scripts on {}", o.object)}</h2>
+                        <p class="hint">
+                            "The game's own code isn't shown: only the names your mod can use. Hook a method to run your code before or after it (the code is copied, ready to paste into your script)."
+                        </p>
+                        <div class="outline-list">
+                            {o.scripts.into_iter().map(|(name, result)| view! {
+                                <section class="outline-script">
+                                    <h3>{icon("Script")}{name}</h3>
+                                    {match result {
+                                        None => view! { <p class="hint">"Reading…"</p> }.into_any(),
+                                        Some(Err(e)) => view! { <p class="error-text">{e}</p> }.into_any(),
+                                        Some(Ok(found)) => {
+                                            let class = found.type_name.clone();
+                                            view! {
+                                                {(!found.bases.is_empty()).then(|| view! {
+                                                    <p class="hint">{format!("{} · builds on {}", found.type_name, found.bases.join(" → "))}</p>
+                                                })}
+                                                <div class="outline-methods">
+                                                    {found.methods.into_iter().map(|m| {
+                                                        let (before_class, after_class) = (class.clone(), class.clone());
+                                                        let (before_name, after_name) = (m.name.clone(), m.name.clone());
+                                                        view! {
+                                                            <div class="outline-method">
+                                                                {icon("MemberMethod")}
+                                                                <span class="outline-sig">
+                                                                    <b>{m.name.clone()}</b>
+                                                                    {format!("({})", m.params)}
+                                                                    <span class="hint">{format!(" → {}", m.returns)}</span>
+                                                                </span>
+                                                                {m.is_static.then(|| view! { <span class="chip">"static"</span> })}
+                                                                <button class="button small" title="Copy code that runs before it" on:click=move |_| copy_hook(before_class.clone(), before_name.clone(), false)>"Before"</button>
+                                                                <button class="button small" title="Copy code that runs after it" on:click=move |_| copy_hook(after_class.clone(), after_name.clone(), true)>"After"</button>
+                                                            </div>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            }
+                                                .into_any()
+                                        }
+                                    }}
+                                </section>
+                            }).collect_view()}
+                        </div>
+                        <div class="outline-actions">
+                            <button class="button" on:click=move |_| outline.set(None)>"Close"</button>
+                        </div>
+                    </div>
+                </div>
+            })}
+
             // Picking a sprite, font… the game has loaded
             {move || picker.get().map(|p| {
                 let title = format!("Pick a {}", p.member.type_name.rsplit('.').next().unwrap_or("value"));
@@ -4029,8 +4942,8 @@ pub fn ChangesView(
                 if view.edits.is_empty() {
                     return view! {
                         <p class="log-empty">
-                            "No changes yet. Change something on the Game screen while recording, and it's kept here and "
-                            "written into your mod's code, so players get it too."
+                            "No changes yet. Change something on the Game screen (Local), and it's kept here and "
+                            "written into your mod's code, so players get it too. Ctrl+Z undoes a change."
                         </p>
                     }
                         .into_any();

@@ -656,6 +656,12 @@ pub struct FrameHeader {
     /// The selected object's box on screen (x, y from the top-left, width, height).
     #[serde(default)]
     pub selection: Option<Vec<f64>>,
+    /// The editor's copy: what the game's own camera shows (while the view is moved) and
+    /// what the player sees, as boxes on screen.
+    #[serde(default, rename = "gameView")]
+    pub game_view: Option<Vec<f64>>,
+    #[serde(default, rename = "playerView")]
+    pub player_view: Option<Vec<f64>>,
 }
 
 /// Where an object is, for keeping changes (see src-tauri/src/live_edits.rs).
@@ -702,6 +708,53 @@ pub enum Edit {
         name: String,
         made: Target,
     },
+    /// A script of the mod attached to an object (src-tauri/src/live_edits.rs).
+    Attach {
+        target: Target,
+        /// The file, relative to the project.
+        script: String,
+        name: String,
+    },
+}
+
+/// A script just attached to an object: its new file, and the mod's changes.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct Attached {
+    pub path: String,
+    pub view: EditsView,
+}
+
+pub async fn live_attach(id: &str, target: &Target, object: &str) -> Result<Attached, String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        id: &'a str,
+        target: &'a Target,
+        object: &'a str,
+    }
+    invoke("live_attach", &Args { id, target, object }).await
+}
+
+/// A script of the game's, as names only (bridge/Inspector.cs `Outline`): its class, what
+/// it builds on, and its methods.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct ScriptOutline {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub name: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub methods: Vec<OutlineMethod>,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct OutlineMethod {
+    pub name: String,
+    pub params: String,
+    pub returns: String,
+    #[serde(rename = "static")]
+    pub is_static: bool,
+    pub public: bool,
 }
 
 #[derive(Clone, PartialEq, Deserialize, Default)]
@@ -746,6 +799,15 @@ pub struct CopyState {
     /// The game's state ("MAIN_MENU", "PLAYING"…).
     #[serde(default)]
     pub state: Option<String>,
+    /// Where the camera is (x, y, z).
+    #[serde(default)]
+    pub camera: Option<Vec<f64>>,
+    /// The editor moves the camera (not the game).
+    #[serde(default, rename = "freeCamera")]
+    pub free_camera: bool,
+    /// The editor's copy holds physics still (it does once it's settled in a room).
+    #[serde(default, rename = "physicsPaused")]
+    pub physics_paused: bool,
 }
 
 /// The live editor's two copies of the game (src-tauri/src/lib.rs `local_status`).
@@ -759,6 +821,9 @@ pub struct LiveStatus {
     pub remote: bool,
     #[serde(default)]
     pub state: Option<CopyState>,
+    /// Where the played copy is (to frame the player's view in Local).
+    #[serde(default)]
+    pub player: Option<CopyState>,
 }
 
 /// Which copy of the game the live editor shows: its own (Local) or the one being

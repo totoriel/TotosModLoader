@@ -135,7 +135,7 @@ constructors (as each object is made), and a property's code is `"Class.get_Name
 read) and `"Class.set_Name"` (when it's changed). Arguments passed by `ref` or `out` work
 both ways: in `before`, changing them changes what the method gets; in `after`, they hold
 what the method set, and changing them changes what the caller gets back. Find classes and methods with the launcher's suggestions (type
-`before("` and a few letters), the live editor's inspector, or a .NET decompiler.
+`before("` and a few letters) or the live editor's inspector.
 
 ```lua
 -- Say so whenever Hornet gets hurt.

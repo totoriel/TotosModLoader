@@ -131,6 +131,28 @@ const breakpointGutter = [
   }),
 ];
 
+// Nodes dragged in from the live editor's scene tree: the code that finds the object, or
+// with Ctrl held while dropping, a variable holding it (like Godot's Ctrl+drag).
+const nodeDrop = EditorView.domEventHandlers({
+  drop(event, view) {
+    const data = event.dataTransfer && event.dataTransfer.getData('application/x-toto-node');
+    if (!data) return false;
+    let node;
+    try {
+      node = JSON.parse(data);
+    } catch {
+      return false;
+    }
+    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+    if (pos == null) return false;
+    const text = event.ctrlKey || event.metaKey ? node.declaration : node.find;
+    event.preventDefault();
+    view.dispatch({ changes: { from: pos, insert: text }, selection: { anchor: pos + text.length } });
+    view.focus();
+    return true;
+  },
+});
+
 // The line the game is paused at.
 const pausedEffect = StateEffect.define();
 const pausedLine = Decoration.line({ class: 'cm-paused-line' });
@@ -425,7 +447,7 @@ class Workspace {
   extensions(lang, key) {
     return [
       lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), foldGutter(),
-      drawSelection(), dropCursor(), EditorState.allowMultipleSelections.of(true), indentOnInput(),
+      drawSelection(), dropCursor(), nodeDrop, EditorState.allowMultipleSelections.of(true), indentOnInput(),
       syntaxHighlighting(highlight), bracketMatching(), closeBrackets(),
       autocompletion({
         override: [(c) => this.codeSuggestions(c), (c) => this.snippets(c)],

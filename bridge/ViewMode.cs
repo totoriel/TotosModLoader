@@ -36,6 +36,18 @@ namespace TotosModLoader.LiveEditor
         private static GameObject hiddenHero;
         private static string goingTo;
         private static bool freeCamera;
+        // Where the game's own camera was when the editor took it over (its view is framed in
+        // the picture), and the played copy's camera when it's in the same room.
+        private static Vector3? gameCamera;
+        private static float gameOrthoSize;
+        private static Vector3? playerCamera;
+        // Physics holds still once the copy is in a room (edits to things with physics stay
+        // put, as in Godot's editor), and runs while it travels (Hornet has to walk in).
+        private static bool travelling;
+        private static int trips;
+        private static float settledSince = -1f;
+        private static bool physicsPaused;
+        private static SimulationMode2D physicsWas;
 
         // --- Starting: never save ---
 
@@ -151,6 +163,71 @@ namespace TotosModLoader.LiveEditor
             }
             StopInput();
             HideHero();
+            // While the view is moved, the interface is shown in the room (as Godot's editor
+            // shows a CanvasLayer), not stuck to the view.
+            InterfaceView.Tick(freeCamera, MainCamera(), gameCamera, gameOrthoSize);
+            HoldPhysics();
+        }
+
+        /// <summary>
+        /// Stops physics a moment after the copy has settled in a room, and lets it run again
+        /// while it goes somewhere: the room only fades in once the hidden Hornet has walked in.
+        /// </summary>
+        private static void HoldPhysics()
+        {
+            string state = null;
+            var gm = Singleton("GameManager");
+            try
+            {
+                state = gm == null ? null : PropertyOf(gm, "GameState")?.GetValue(gm, null)?.ToString();
+            }
+            catch (Exception)
+            {
+                // Not ready yet.
+            }
+            float now = Time.unscaledTime;
+            bool inRoom = !travelling && state == "PLAYING";
+            if (!inRoom)
+            {
+                settledSince = -1f;
+            }
+            else if (settledSince < 0f)
+            {
+                settledSince = now;
+            }
+            bool pause = inRoom && now - settledSince > 1.5f;
+            if (pause && !physicsPaused)
+            {
+                physicsWas = Physics2D.simulationMode;
+                Physics2D.simulationMode = SimulationMode2D.Script;
+                physicsPaused = true;
+            }
+            else if (!pause && physicsPaused)
+            {
+                Physics2D.simulationMode = physicsWas;
+                physicsPaused = false;
+            }
+        }
+
+        /// <summary>A trip to a room: physics runs until it's over.</summary>
+        private static IEnumerator Trip(IEnumerator inner)
+        {
+            int mine = ++trips;
+            travelling = true;
+            try
+            {
+                while (inner.MoveNext())
+                {
+                    yield return inner.Current;
+                }
+            }
+            finally
+            {
+                if (trips == mine)
+                {
+                    travelling = false;
+                }
+            }
         }
 
         // The game's code, found by name once: searching for a type goes through every
@@ -326,6 +403,7 @@ namespace TotosModLoader.LiveEditor
                 ["camera"] = cam == null ? null : new List<object> { cam.transform.position.x, cam.transform.position.y, cam.transform.position.z },
                 ["freeCamera"] = freeCamera,
                 ["goingTo"] = goingTo,
+                ["physicsPaused"] = physicsPaused,
             };
         }
 
@@ -343,7 +421,7 @@ namespace TotosModLoader.LiveEditor
                 throw new Problem("Only the editing copy goes to rooms on its own.");
             }
             goingTo = scene;
-            Runner.Instance.StartCoroutine(GoRoutine(slot, scene, gate ?? "", camera));
+            Runner.Instance.StartCoroutine(Trip(GoRoutine(slot, scene, gate ?? "", camera)));
             return State();
         }
 
@@ -441,6 +519,26 @@ namespace TotosModLoader.LiveEditor
         /// <summary>Turns the game's camera control off (the launcher moves it) or back on (it follows Hornet).</summary>
         private static void SetFree(bool free)
         {
+            if (free && !freeCamera && MainCamera() is UnityEngine.Camera cam && cam != null)
+            {
+                gameCamera = cam.transform.position;
+                gameOrthoSize = cam.orthographicSize;
+            }
+            else if (!free && freeCamera && gameCamera is Vector3 home && MainCamera() is UnityEngine.Camera back && back != null)
+            {
+                // Back where the game had it: the game steers the camera sideways and up and
+                // down, but not how far back it is (zooming changed that).
+                var mover = back.transform.parent != null ? back.transform.parent : back.transform;
+                mover.position += home - back.transform.position;
+                if (back.orthographic)
+                {
+                    back.orthographicSize = gameOrthoSize;
+                }
+            }
+            if (!free)
+            {
+                gameCamera = null;
+            }
             var cameras = Cameras();
             if (cameras != null)
             {
@@ -712,6 +810,83 @@ namespace TotosModLoader.LiveEditor
             }
             mover.position += wanted - cam.transform.position;
             return State();
+        }
+        // --- Where the cameras are: the game's own and the player's, framed in the picture ---
+
+        /// <summary>Puts the camera at a place (the launcher's Back after Frame room).</summary>
+        public static object Place(double x, double y, double z)
+        {
+            if (!On)
+            {
+                throw new Problem("Only the editing copy's camera moves freely.");
+            }
+            var cam = MainCamera() ?? throw new Problem("The game has no camera right now.");
+            if (!freeCamera)
+            {
+                SetFree(true);
+            }
+            var mover = cam.transform.parent != null ? cam.transform.parent : cam.transform;
+            mover.position += new Vector3((float)x, (float)y, (float)z) - cam.transform.position;
+            return State();
+        }
+
+        /// <summary>Where the played copy's camera is (null: not in this room), to frame what the player sees.</summary>
+        public static object SetPlayer(Dictionary<string, object> args)
+        {
+            playerCamera = Json.Has(args, "x") && Json.Has(args, "y") && Json.Has(args, "z")
+                ? new Vector3((float)Json.Num(args, "x"), (float)Json.Num(args, "y"), (float)Json.Num(args, "z"))
+                : (Vector3?)null;
+            return null;
+        }
+
+        /// <summary>
+        /// For each picture: what the game's own camera shows (while the editor has moved the
+        /// view) and what the player sees, as boxes on screen, like Godot's camera frames.
+        /// </summary>
+        public static void AddFrames(Dictionary<string, object> header)
+        {
+            if (!On)
+            {
+                return;
+            }
+            var cam = MainCamera();
+            if (cam == null)
+            {
+                return;
+            }
+            if (freeCamera && gameCamera is Vector3 game && ViewRect(cam, game, gameOrthoSize) is Rect g)
+            {
+                header["gameView"] = new List<object> { g.x, g.y, g.width, g.height };
+            }
+            if (playerCamera is Vector3 player && ViewRect(cam, player, gameOrthoSize > 0 ? gameOrthoSize : cam.orthographicSize) is Rect p)
+            {
+                header["playerView"] = new List<object> { p.x, p.y, p.width, p.height };
+            }
+        }
+
+        /// <summary>
+        /// What a camera like the game's, at <paramref name="at"/>, shows of the room's plane
+        /// (z = 0), as a box on the screen of <paramref name="cam"/> (pixels from the top-left).
+        /// </summary>
+        private static Rect? ViewRect(UnityEngine.Camera cam, Vector3 at, float orthoSize)
+        {
+            float halfHeight = cam.orthographic
+                ? orthoSize
+                : Mathf.Abs(at.z) * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float halfWidth = halfHeight * cam.aspect;
+            var corners = new[]
+            {
+                new Vector3(at.x - halfWidth, at.y - halfHeight, 0f),
+                new Vector3(at.x + halfWidth, at.y - halfHeight, 0f),
+                new Vector3(at.x - halfWidth, at.y + halfHeight, 0f),
+                new Vector3(at.x + halfWidth, at.y + halfHeight, 0f),
+            };
+            var box = Viewport.Enclose(corners.Select(cam.WorldToScreenPoint).Where(c => c.z >= 0));
+            if (!(box is Rect b))
+            {
+                return null;
+            }
+            return new Rect(b.x, Screen.height - b.yMax, b.width, b.height);
         }
     }
 }

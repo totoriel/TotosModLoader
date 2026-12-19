@@ -1245,11 +1245,18 @@ async fn local_status(app: AppHandle, live: State<'_, Live>) -> Result<serde_jso
     } else {
         None
     };
+    // Where the player is, to frame their view in the editor's copy.
+    let player = if remote {
+        live.remote_state().await
+    } else {
+        None
+    };
     Ok(serde_json::json!({
         "running": running,
         "local": local,
         "remote": remote,
         "state": state,
+        "player": player,
     }))
 }
 
@@ -1388,6 +1395,18 @@ fn live_renamed(
     live_edits::renamed(&dir, &info, &from, &to_path, &name)
 }
 
+/// Attaches a new script to an object (the live editor's Attach Script).
+#[tauri::command]
+fn live_attach(
+    app: AppHandle,
+    id: String,
+    target: Target,
+    object: String,
+) -> Result<live_edits::Attached, String> {
+    let (dir, info) = project_for_edits(&app, &id)?;
+    live_edits::attach(&dir, &info, target, &object)
+}
+
 #[tauri::command]
 fn live_keep(app: AppHandle, id: String, index: usize, keep: bool) -> Result<EditsView, String> {
     let (dir, info) = project_for_edits(&app, &id)?;
@@ -1451,6 +1470,7 @@ pub fn run() {
             live_forget_object,
             live_renamed,
             live_keep,
+            live_attach,
             search_mods,
             mod_details,
             mod_readme,

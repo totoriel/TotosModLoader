@@ -48,12 +48,30 @@ const CONNECTION_FILE: &str = "live-editor.json";
 const VIEW_FILE: &str = "live-view.json";
 /// What the live editor asks the copy it shows (Local or Remote).
 const SHOWN_COMMANDS: &[&str] = &[
-    "scenes", "children", "find", "resolve", "inspect", "set", "enable", "activate", "pick",
-    "move", "assets", "create", "delete", "rename", "picture", "locate", "time",
+    "scenes",
+    "children",
+    "find",
+    "resolve",
+    "inspect",
+    "set",
+    "enable",
+    "activate",
+    "pick",
+    "move",
+    "assets",
+    "create",
+    "delete",
+    "rename",
+    "picture",
+    "locate",
+    "time",
+    "script-outline",
 ];
 /// What only the editing copy (Local) does.
 const LOCAL_COMMANDS: &[&str] = &[
     "view-camera",
+    "view-place",
+    "view-player",
     "view-go",
     "view-frame",
     "view-title",
@@ -320,6 +338,14 @@ impl Live {
         }
         view.request("view-go", go, short).await?;
         Ok(played)
+    }
+
+    /// Where the played copy is (its room and camera), if it's connected.
+    pub async fn remote_state(&self) -> Option<Value> {
+        let play = self.connection()?;
+        play.request("view-state", json!({}), Duration::from_secs(5))
+            .await
+            .ok()
     }
 
     /// Where the editor's copy is (its save, room, camera), if it's connected.

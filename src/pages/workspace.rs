@@ -896,6 +896,17 @@ pub fn Workspace(
         }),
         start: Callback::new(move |()| test_in_game()),
         start_label: "▶ Test in game",
+        language: Some(match project.kind.as_str() {
+            "lua" => "lua",
+            "python" => "python",
+            "rust" => "rust",
+            _ => "csharp",
+        }),
+        // Attached scripts: a new file shows in the list, and opens on the Code screen.
+        open_file: Some(Callback::new(move |path: String| {
+            refresh_files();
+            show_file(path, None);
+        })),
     });
 
     let toggle_menu = move |m: Menu| {

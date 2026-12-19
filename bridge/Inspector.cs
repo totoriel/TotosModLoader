@@ -179,6 +179,42 @@ namespace TotosModLoader.LiveEditor
             return enabled.GetValue(c, null);
         }
 
+        /// <summary>
+        /// A script's outline: its class, the classes it builds on, and its methods' names,
+        /// parameters and results (the names a mod hooks), read by reflection. Never code.
+        /// </summary>
+        public static Dictionary<string, object> Outline(GameObject go, string fullType, int index)
+        {
+            var type = FindComponent(go, fullType, index).GetType();
+            var bases = new List<object>();
+            for (var t = type.BaseType; t != null && t != typeof(MonoBehaviour) && t != typeof(Behaviour) && t != typeof(Component) && t != typeof(object); t = t.BaseType)
+            {
+                bases.Add(TypeName(t));
+            }
+            string Short(Type t) => t.IsByRef ? "ref " + Short(t.GetElementType()) : t.Name;
+            var methods = type.GetMethods(Declared | BindingFlags.Static)
+                .Where(m => !m.IsSpecialName && !m.Name.StartsWith("<", StringComparison.Ordinal)
+                    && !m.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), false))
+                .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(500)
+                .Select(m => (object)new Dictionary<string, object>
+                {
+                    ["name"] = m.Name,
+                    ["params"] = string.Join(", ", m.GetParameters().Select(p => Short(p.ParameterType) + " " + p.Name)),
+                    ["returns"] = Short(m.ReturnType),
+                    ["static"] = m.IsStatic,
+                    ["public"] = m.IsPublic,
+                })
+                .ToList();
+            return new Dictionary<string, object>
+            {
+                ["type"] = TypeName(type),
+                ["name"] = type.Name,
+                ["bases"] = bases,
+                ["methods"] = methods,
+            };
+        }
+
         public static Component FindComponent(GameObject go, string fullType, int index)
         {
             int n = 0;

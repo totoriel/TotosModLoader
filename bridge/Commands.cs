@@ -223,6 +223,14 @@ namespace TotosModLoader.LiveEditor
                     return ViewMode.Rooms();
                 case "saves":
                     return ViewMode.Saves();
+                case "view-place":
+                    return ViewMode.Place(Json.Num(a, "x"), Json.Num(a, "y"), Json.Num(a, "z"));
+                case "view-player":
+                    return ViewMode.SetPlayer(a);
+                case "script-outline":
+                    // A script of the game's: its class, and its methods' names and parameters
+                    // (read by reflection: no code).
+                    return Inspector.Outline(Hierarchy.Go(a), Json.Str(a, "type"), Json.Int(a, "index", 0));
                 case "view-frame":
                     return ViewMode.FrameRoom();
                 case "view-title":

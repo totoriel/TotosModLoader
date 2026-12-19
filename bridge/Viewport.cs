@@ -314,6 +314,8 @@ namespace TotosModLoader.LiveEditor
                 ["fps"] = lastDrawn,
                 ["skipped"] = lastSkipped,
             };
+            // The editing copy: the game's camera and the player's view, framed.
+            ViewMode.AddFrames(header);
             if (selected != null && selected.activeInHierarchy && Viewport.ScreenRect(selected) is Rect r)
             {
                 header["selection"] = new List<object> { r.x, r.y, r.width, r.height };
@@ -331,16 +333,19 @@ namespace TotosModLoader.LiveEditor
         public static Rect? ScreenRect(GameObject go)
         {
             Rect? box;
+            Camera drawnBy;
             var canvas = go.transform is RectTransform ? go.GetComponentInParent<Canvas>() : null;
             if (canvas != null)
             {
                 var cam = CanvasCamera(canvas);
+                drawnBy = cam;
                 ((RectTransform)go.transform).GetWorldCorners(Corners);
                 box = Enclose(Corners.Select(c => (Vector3)RectTransformUtility.WorldToScreenPoint(cam, c)));
             }
             else
             {
                 var cam = CameraFor(go.layer);
+                drawnBy = cam;
                 if (cam == null)
                 {
                     return null;
@@ -355,6 +360,10 @@ namespace TotosModLoader.LiveEditor
                 return null;
             }
             var b = box.Value;
+            if (InterfaceView.Draws(drawnBy))
+            {
+                b = InterfaceView.FromInterface(b);
+            }
             return new Rect(b.x, Screen.height - b.yMax, b.width, b.height);
         }
 
@@ -380,6 +389,8 @@ namespace TotosModLoader.LiveEditor
             public Renderer Renderer;
             public Graphic Graphic;
             public Camera Camera;
+            /// <summary>The pointer as its camera sees it (in the interface's picture, while that's in the room).</summary>
+            public Vector2 Point;
         }
 
         /// <summary>
@@ -405,7 +416,14 @@ namespace TotosModLoader.LiveEditor
                 }
                 var root = graphic.canvas.rootCanvas;
                 var cam = CanvasCamera(root);
-                if (!RectTransformUtility.RectangleContainsScreenPoint(graphic.rectTransform, point, cam))
+                // The interface shown in the room: the pointer in its picture.
+                bool inPicture = InterfaceView.Draws(cam);
+                var at = point;
+                if (inPicture && !InterfaceView.ToInterface(point, out at))
+                {
+                    continue;
+                }
+                if (!RectTransformUtility.RectangleContainsScreenPoint(graphic.rectTransform, at, cam))
                 {
                     continue;
                 }
@@ -414,7 +432,7 @@ namespace TotosModLoader.LiveEditor
                 {
                     Go = graphic.gameObject,
                     Ui = true,
-                    Band = root.renderMode == RenderMode.ScreenSpaceOverlay || cam == null ? 2 : 1,
+                    Band = root.renderMode == RenderMode.ScreenSpaceOverlay || cam == null || inPicture ? 2 : 1,
                     CameraDepth = cam != null ? cam.depth : 0,
                     Transparent = 1,
                     SortingLayer = UnityEngine.SortingLayer.GetLayerValueFromID(sorting.sortingLayerID),
@@ -423,8 +441,9 @@ namespace TotosModLoader.LiveEditor
                     UiDepth = graphic.depth,
                     Graphic = graphic,
                     Camera = cam,
+                    Point = at,
                 };
-                if (hit.Band == 1)
+                if (hit.Band == 1 && !inPicture)
                 {
                     hit.Distance = root.renderMode == RenderMode.ScreenSpaceCamera
                         ? root.planeDistance
@@ -436,7 +455,8 @@ namespace TotosModLoader.LiveEditor
             float wide = Screen.width * 0.95f, tall = Screen.height * 0.95f;
             foreach (var r in Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
             {
-                if (!r.enabled || !r.isVisible || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer)
+                if (!r.enabled || !r.isVisible || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer
+                    || InterfaceView.IsOwn(r))
                 {
                     continue;
                 }
@@ -445,7 +465,11 @@ namespace TotosModLoader.LiveEditor
                     continue;
                 }
                 var cam = CameraFor(r.gameObject.layer);
-                if (cam == null || !(Project(cam, r.bounds) is Rect box) || !box.Contains(point))
+                // Drawn into the interface's picture (the HUD, while it's in the room): the pointer there.
+                bool inPicture = InterfaceView.Draws(cam);
+                var at = point;
+                if (cam == null || (inPicture && !InterfaceView.ToInterface(point, out at))
+                    || !(Project(cam, r.bounds) is Rect box) || !box.Contains(at))
                 {
                     continue;
                 }
@@ -460,7 +484,9 @@ namespace TotosModLoader.LiveEditor
                 hits.Add(new Hit
                 {
                     Go = r.gameObject,
-                    Band = 1,
+                    Ui = inPicture,
+                    Band = inPicture ? 2 : 1,
+                    Point = at,
                     CameraDepth = cam.depth,
                     Transparent = queue > 2500 ? 1 : 0,
                     SortingLayer = UnityEngine.SortingLayer.GetLayerValueFromID(layerId),
@@ -502,7 +528,7 @@ namespace TotosModLoader.LiveEditor
                 float alpha = 1f;
                 if (h.Graphic != null && tested++ < 80)
                 {
-                    alpha = PixelTest.UiAlpha(h.Graphic, h.Camera, point);
+                    alpha = PixelTest.UiAlpha(h.Graphic, h.Camera, h.Point);
                     if (alpha < PixelTest.Visible)
                     {
                         seen.Remove(h.Go);
@@ -511,7 +537,7 @@ namespace TotosModLoader.LiveEditor
                 }
                 else if (h.Renderer != null && tested++ < 80)
                 {
-                    alpha = PixelTest.Alpha(h.Renderer, h.Camera, point);
+                    alpha = PixelTest.Alpha(h.Renderer, h.Camera, h.Point);
                     if (alpha < PixelTest.Visible)
                     {
                         seen.Remove(h.Go);
@@ -614,6 +640,10 @@ namespace TotosModLoader.LiveEditor
                 var rt = (RectTransform)go.transform;
                 var before = Inspector.Encode(rt.anchoredPosition, "vector2");
                 var cam = CanvasCamera(canvas);
+                if (InterfaceView.Draws(cam))
+                {
+                    delta /= InterfaceView.Scale;
+                }
                 Vector2 screen = RectTransformUtility.WorldToScreenPoint(cam, rt.position);
                 var plane = rt.parent as RectTransform;
                 if (RectTransformUtility.ScreenPointToWorldPointInRectangle(plane != null ? plane : rt, screen + delta, cam, out var world))
@@ -623,6 +653,10 @@ namespace TotosModLoader.LiveEditor
                 return Moved("UnityEngine.RectTransform", "anchoredPosition", "vector2", before, Inspector.Encode(rt.anchoredPosition, "vector2"));
             }
             var camera = CameraFor(go.layer) ?? throw new Problem("No camera shows this object.");
+            if (InterfaceView.Draws(camera))
+            {
+                delta /= InterfaceView.Scale;
+            }
             var t = go.transform;
             var was = Inspector.Encode(t.localPosition, "vector3");
             var p = camera.WorldToScreenPoint(t.position);
@@ -649,7 +683,7 @@ namespace TotosModLoader.LiveEditor
             Camera best = null;
             foreach (var cam in Camera.allCameras)
             {
-                if ((cam.cullingMask & (1 << layer)) == 0)
+                if ((cam.cullingMask & (1 << layer)) == 0 || InterfaceView.IsOwn(cam))
                 {
                     continue;
                 }
