@@ -1,0 +1,83 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Python mods for Toto's Mod Loader: a BepInEx plugin that runs mods written in Python
+    (IronPython 3.4, a Python for .NET, with a trimmed copy of its standard library).
+    Players get it from Thunderstore as a dependency of Python mods; the launcher also
+    ships a copy (src-tauri/resources/python/runtime.zip) for testing mods before they're
+    published. After changing this project, run `dotnet build -c Release` here: it makes
+    that zip and packs the Thunderstore package into dist/.
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>TotosModLoader.Python</AssemblyName>
+    <RootNamespace>TotosModLoader.Python</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Version>1.0.0</Version>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <PathMap>$(MSBuildProjectDirectory)=/</PathMap>
+    <NoWarn>$(NoWarn);NU1701</NoWarn>
+    <!-- The tests' build has other IronPython DLLs: keep them out of this one. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;dist/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BepInEx.Core" Version="5.4.21" />
+    <PackageReference Include="UnityEngine.Modules" Version="6000.0.50" IncludeAssets="compile" />
+    <PackageReference Include="Silksong.GameLibs" Version="1.2.0-silksong1.0.30000" PrivateAssets="all" />
+    <PackageReference Include="IronPython" Version="3.4.2" ExcludeAssets="all" GeneratePathProperty="true" />
+    <PackageReference Include="DynamicLanguageRuntime" Version="1.3.5" ExcludeAssets="all" GeneratePathProperty="true" />
+    <PackageReference Include="IronPython.StdLib" Version="3.4.2" ExcludeAssets="all" GeneratePathProperty="true" />
+    <!-- IronPython uses it and the game doesn't have it (the game has System.Memory and Unsafe). -->
+    <PackageReference Include="System.Buffers" Version="4.5.1" ExcludeAssets="all" GeneratePathProperty="true" />
+  </ItemGroup>
+  <!--
+    Compiled against IronPython's .NET Standard build (same assembly names and versions),
+    because its .NET Framework build mentions types .NET Standard 2.1 lacks; the plugin
+    folder gets the .NET Framework build, which the game's Mono runs.
+  -->
+  <ItemGroup>
+    <Reference Include="IronPython" Private="false"><HintPath>$(PkgIronPython)\lib\netstandard2.0\IronPython.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Dynamic" Private="false"><HintPath>$(PkgDynamicLanguageRuntime)\lib\netstandard2.0\Microsoft.Dynamic.dll</HintPath></Reference>
+    <Reference Include="Microsoft.Scripting" Private="false"><HintPath>$(PkgDynamicLanguageRuntime)\lib\netstandard2.0\Microsoft.Scripting.dll</HintPath></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- What the Lua and Python runtimes share: objects, hooks, the class list. -->
+    <Compile Include="../shared/*.cs" />
+    <!-- What every mod has without importing anything (PyEngine.Prelude). -->
+    <EmbeddedResource Include="prelude.py" />
+  </ItemGroup>
+
+  <!-- The plugin folder: the runtime, IronPython, and the standard library minus what mods don't need. -->
+  <Target Name="PluginFolder" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PluginStage>$(IntermediateOutputPath)plugin/</PluginStage>
+      <StdLibRoot>$(PkgIronPython_StdLib)\content\lib\</StdLibRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <PluginDll Include="$(TargetPath);$(PkgIronPython)\lib\net462\IronPython.dll;$(PkgIronPython)\lib\net462\IronPython.Modules.dll;$(PkgDynamicLanguageRuntime)\lib\net462\Microsoft.Dynamic.dll;$(PkgDynamicLanguageRuntime)\lib\net462\Microsoft.Scripting.dll;$(PkgDynamicLanguageRuntime)\lib\net462\Microsoft.Scripting.Metadata.dll;$(PkgSystem_Buffers)\lib\net461\System.Buffers.dll" />
+      <StdLib Include="$(StdLibRoot)**\*" Exclude="$(StdLibRoot)ensurepip\**;$(StdLibRoot)distutils\**;$(StdLibRoot)pydoc_data\**;$(StdLibRoot)lib2to3\**;$(StdLibRoot)turtledemo\**;$(StdLibRoot)msilib\**;$(StdLibRoot)unittest\**;$(StdLibRoot)idlelib\**;$(StdLibRoot)tkinter\**;$(StdLibRoot)test\**;$(StdLibRoot)venv\**;$(StdLibRoot)site-packages\**;$(StdLibRoot)turtle.py;$(StdLibRoot)pydoc.py;$(StdLibRoot)doctest.py;$(StdLibRoot)**\__pycache__\**" />
+    </ItemGroup>
+    <RemoveDir Directories="$(PluginStage)" />
+    <Copy SourceFiles="@(PluginDll)" DestinationFolder="$(PluginStage)" />
+    <Copy SourceFiles="@(StdLib)" DestinationFiles="@(StdLib->'$(PluginStage)Lib\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <MakeDir Directories="$(MSBuildProjectDirectory)/../src-tauri/resources/python" />
+    <ZipDirectory SourceDirectory="$(PluginStage)" DestinationFile="$(MSBuildProjectDirectory)/../src-tauri/resources/python/runtime.zip" Overwrite="true" />
+  </Target>
+
+  <!-- The Thunderstore package that Python mods depend on. -->
+  <Target Name="PackForThunderstore" AfterTargets="PluginFolder" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PackStage>$(IntermediateOutputPath)thunderstore/</PackStage>
+    </PropertyGroup>
+    <ItemGroup>
+      <PluginFiles Include="$(PluginStage)**\*" />
+    </ItemGroup>
+    <RemoveDir Directories="$(PackStage)" />
+    <Copy SourceFiles="thunderstore/manifest.json;thunderstore/icon.png;README.md;THIRD-PARTY-LICENSES.txt" DestinationFolder="$(PackStage)" />
+    <Copy SourceFiles="@(PluginFiles)" DestinationFiles="@(PluginFiles->'$(PackStage)plugins\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <MakeDir Directories="dist" />
+    <ZipDirectory SourceDirectory="$(PackStage)" DestinationFile="dist/Totoriel-PythonRuntime-$(Version).zip" Overwrite="true" />
+  </Target>
+</Project>

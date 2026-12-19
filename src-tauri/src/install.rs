@@ -109,16 +109,28 @@ struct PackageManifest {
 }
 
 /// Installs a package zip from disk (a mod someone is making) under `team`, plus
-/// whatever it depends on from Thunderstore.
+/// whatever it depends on from Thunderstore, except the packages in `provided`
+/// ("Owner-Name", put there some other way).
 pub async fn install_package_file(
     app: &AppHandle,
     catalog: &Catalog,
     profile: &mut Profile,
     zip: Vec<u8>,
     team: &str,
+    provided: &[&str],
 ) -> Result<InstalledMod, String> {
     let manifest = read_manifest(&zip)?;
-    install_missing(app, catalog, profile, &manifest.dependencies).await?;
+    let needed: Vec<String> = manifest
+        .dependencies
+        .iter()
+        .filter(|dependency| {
+            !provided
+                .iter()
+                .any(|p| dependency.as_str() == *p || dependency.starts_with(&format!("{p}-")))
+        })
+        .cloned()
+        .collect();
+    install_missing(app, catalog, profile, &needed).await?;
 
     let full_name = format!("{team}-{}", manifest.name);
     profile.clear_files(&full_name)?;

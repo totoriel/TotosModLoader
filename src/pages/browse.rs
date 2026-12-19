@@ -8,7 +8,7 @@ use leptos::{
 
 use crate::{
     app::Page,
-    components::{PageHeader, plural},
+    components::plural,
     format,
     ipc::{self, Kind, ModSummary, SortOrder},
     state::AppState,
@@ -25,6 +25,7 @@ enum Status {
 
 #[component]
 pub fn BrowsePage() -> impl IntoView {
+    let state = AppState::get();
     let kind = RwSignal::new(Kind::Mods);
     let query = RwSignal::new(String::new());
     let sort = RwSignal::new(SortOrder::Downloads);
@@ -92,8 +93,10 @@ pub fn BrowsePage() -> impl IntoView {
     let tab = move |value: Kind, label: &'static str| {
         view! {
             <button
-                class="segment"
+                class="seg-item"
+                role="tab"
                 class:active=move || kind.get() == value
+                aria-selected=move || (kind.get() == value).to_string()
                 on:click=move |_| kind.set(value)
             >
                 {label}
@@ -102,15 +105,28 @@ pub fn BrowsePage() -> impl IntoView {
     };
 
     view! {
-        <PageHeader title="Browse" subtitle="Mods and modpacks for Hollow Knight: Silksong from Thunderstore."/>
+        <header class="page-head">
+            <div class="page-head-text">
+                <h1>"Browse mods"</h1>
+                <p class="page-sub">
+                    {move || {
+                        format!(
+                            "Mods and modpacks for Hollow Knight: Silksong, from Thunderstore. Mods go into “{}”; a modpack gets a profile of its own.",
+                            state.profiles.with(|p| p.active.clone()),
+                        )
+                    }}
+                </p>
+            </div>
+        </header>
         <div class="toolbar">
-            <div class="segmented" role="tablist">
+            <div class="seg" role="tablist" aria-label="Show">
                 {tab(Kind::Mods, "Mods")} {tab(Kind::Modpacks, "Modpacks")}
             </div>
             <label class="search">
                 <span class="search-icon" inner_html=Page::Browse.icon()></span>
                 <input
                     type="search"
+                    aria-label="Search"
                     placeholder=move || {
                         if kind.get() == Kind::Modpacks { "Search modpacks" } else { "Search mods" }
                     }
@@ -165,13 +181,13 @@ pub fn BrowsePage() -> impl IntoView {
                             }
                         }
                     >
-                        <div class="mod-list">
+                        <ul class="list-card">
                             <For
                                 each=move || mods.get()
                                 key=|m| m.full_name.clone()
-                                children=move |m| view! { <ModCard m=m/> }
+                                children=move |m| view! { <ModRow m=m/> }
                             />
-                        </div>
+                        </ul>
                         <Show when=move || { mods.with(Vec::len) < total.get() }>
                             <button
                                 class="button load-more"
@@ -190,7 +206,7 @@ pub fn BrowsePage() -> impl IntoView {
 }
 
 #[component]
-fn ModCard(m: ModSummary) -> impl IntoView {
+fn ModRow(m: ModSummary) -> impl IntoView {
     let state = AppState::get();
     let ModSummary {
         full_name,
@@ -214,7 +230,7 @@ fn ModCard(m: ModSummary) -> impl IntoView {
     let show_contents = RwSignal::new(false);
     let content_count = contents.len();
 
-    // The whole card opens the mod's page; the buttons inside it don't.
+    // The whole row opens the mod's page; the buttons inside it don't.
     let open = {
         let full_name = full_name.clone();
         move || state.open_mod(full_name.clone())
@@ -234,20 +250,15 @@ fn ModCard(m: ModSummary) -> impl IntoView {
     };
 
     view! {
-        <article
-            class="card mod-card clickable"
-            tabindex="0"
-            on:click=move |_| open()
-            on:keydown=open_on_enter
-        >
-            <img class="mod-icon" src=icon_url alt="" loading="lazy"/>
-            <div class="mod-body">
-                <div class="mod-heading">
-                    <h3>{name}</h3>
-                    <span class="mod-owner">"by " {owner}</span>
+        <li class="list-row clickable browse-row" tabindex="0" on:click=move |_| open() on:keydown=open_on_enter>
+            <img class="row-icon big" src=icon_url alt="" loading="lazy"/>
+            <div class="row-main">
+                <div class="row-title">
+                    <span class="row-name">{name}</span>
+                    <span class="row-by">"by " {owner}</span>
                 </div>
-                <p class="mod-desc">{description}</p>
-                <div class="mod-meta">
+                <p class="row-desc two-lines">{description}</p>
+                <div class="row-meta">
                     <span>{format::count(downloads)} " downloads"</span>
                     <span>{format::count(u64::from(rating))} " likes"</span>
                     <span>"Updated " {format::time_ago(&updated)}</span>
@@ -280,9 +291,9 @@ fn ModCard(m: ModSummary) -> impl IntoView {
                     </ul>
                 </Show>
             </div>
-            <div class="mod-side">
-                <span class="mod-version">"v" {version}</span>
-                <div class="mod-actions">
+            <div class="row-side stacked">
+                <span class="row-version">"v" {version}</span>
+                <div class="row-actions">
                     {move || {
                         if !is_modpack && installed.get() {
                             view! { <span class="badge ok">"Installed"</span> }.into_any()
@@ -301,29 +312,29 @@ fn ModCard(m: ModSummary) -> impl IntoView {
                     }}
                 </div>
             </div>
-        </article>
+        </li>
     }
 }
 
 #[component]
 fn ModListSkeleton() -> impl IntoView {
     view! {
-        <div class="mod-list" aria-busy="true">
+        <ul class="list-card" aria-busy="true">
             {(0..6)
                 .map(|_| {
                     view! {
-                        <div class="card mod-card">
+                        <li class="list-row">
                             <div class="sk sk-icon"></div>
-                            <div class="mod-body">
+                            <div class="row-main">
                                 <div class="sk sk-line w40"></div>
                                 <div class="sk sk-line w80"></div>
                                 <div class="sk sk-line w60"></div>
                             </div>
-                        </div>
+                        </li>
                     }
                 })
                 .collect_view()}
-        </div>
+        </ul>
     }
 }
 

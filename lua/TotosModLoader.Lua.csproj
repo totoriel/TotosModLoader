@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Lua mods for Toto's Mod Loader: a BepInEx plugin that runs mods written in Lua
+    (MoonSharp, a Lua interpreter written in C#). Players get it from Thunderstore as a
+    dependency of Lua mods; the launcher also ships a copy (src-tauri/resources/lua) for
+    testing mods before they're published. After changing this project, run
+    `dotnet build -c Release` here: it copies the plugin there and packs the
+    Thunderstore zip into dist/.
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>TotosModLoader.Lua</AssemblyName>
+    <RootNamespace>TotosModLoader.Lua</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Version>1.0.0</Version>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Shortens paths baked into the DLL. -->
+    <PathMap>$(MSBuildProjectDirectory)=/</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BepInEx.Core" Version="5.4.21" />
+    <PackageReference Include="UnityEngine.Modules" Version="6000.0.50" IncludeAssets="compile" />
+    <!-- Unity's UI classes (Canvas, Text…), as the game has them. -->
+    <PackageReference Include="Silksong.GameLibs" Version="1.2.0-silksong1.0.30000" PrivateAssets="all" />
+    <!-- The .NET Framework 4 build suits the game's Mono runtime best. -->
+    <PackageReference Include="MoonSharp" Version="2.0.0" ExcludeAssets="all" GeneratePathProperty="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="MoonSharp.Interpreter">
+      <HintPath>$(PkgMoonSharp)\lib\net40-client\MoonSharp.Interpreter.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <None Remove="dist/**" />
+    <Compile Remove="dist/**;tests/**" />
+    <!-- What the Lua and Python runtimes share: objects, hooks, the class list. -->
+    <Compile Include="../shared/*.cs" />
+  </ItemGroup>
+
+  <!-- The plugin and MoonSharp, for the launcher to install in test profiles. -->
+  <Target Name="CopyToLauncher" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <Copy SourceFiles="$(TargetPath);$(PkgMoonSharp)\lib\net40-client\MoonSharp.Interpreter.dll" DestinationFolder="$(MSBuildProjectDirectory)/../src-tauri/resources/lua" />
+  </Target>
+
+  <!-- The Thunderstore package that Lua mods depend on. -->
+  <Target Name="PackForThunderstore" AfterTargets="CopyToLauncher" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PackStage>$(IntermediateOutputPath)thunderstore/</PackStage>
+    </PropertyGroup>
+    <RemoveDir Directories="$(PackStage)" />
+    <Copy SourceFiles="thunderstore/manifest.json;thunderstore/icon.png;README.md;THIRD-PARTY-LICENSES.txt" DestinationFolder="$(PackStage)" />
+    <Copy SourceFiles="$(TargetPath);$(PkgMoonSharp)\lib\net40-client\MoonSharp.Interpreter.dll" DestinationFolder="$(PackStage)plugins" />
+    <MakeDir Directories="dist" />
+    <ZipDirectory SourceDirectory="$(PackStage)" DestinationFile="dist/Totoriel-LuaRuntime-$(Version).zip" Overwrite="true" />
+  </Target>
+</Project>

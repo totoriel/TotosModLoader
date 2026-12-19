@@ -1,6 +1,8 @@
-//! Code suggestions and live errors for the editor, from csharp-ls (an open-source
-//! C# language server, MIT licensed) speaking LSP over its stdin/stdout. It reads
-//! the mod's project, so it knows BepInEx, Unity and the game's own classes.
+//! Code suggestions and live errors for the editor, from a language server speaking LSP
+//! over its stdin/stdout: csharp-ls (an open-source C# language server, MIT licensed) for
+//! C# mods, which reads the mod's project, so it knows BepInEx, Unity and the game's own
+//! classes; rust-analyzer for Rust mods, which knows the toto crate and Rust, and runs
+//! `cargo check` when a file is saved.
 //!
 //! One server runs at a time, for the project open in the workspace.
 
@@ -12,7 +14,7 @@ use std::{
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -22,7 +24,11 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
-use crate::dotnet::{self, Sdk};
+use crate::{
+    dotnet::{self, Sdk},
+    rust,
+    scripts::{self, Language},
+};
 
 const TOOL: &str = "csharp-ls";
 /// The last csharp-ls release built for .NET 10 (newer ones need .NET 11).
@@ -72,6 +78,10 @@ pub struct CodeIntel {
 struct Session {
     project: String,
     dir: PathBuf,
+    /// rust-analyzer rather than csharp-ls.
+    rust: bool,
+    /// rust-analyzer said it has read everything ("quiescent").
+    quiescent: AtomicBool,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
@@ -83,8 +93,15 @@ struct Session {
 }
 
 impl CodeIntel {
-    /// Starts suggestions for a project (stopping any other project's server).
-    pub async fn start(&self, app: &AppHandle, project: &str, dir: PathBuf) -> Result<(), String> {
+    /// Starts suggestions for a project (stopping any other project's server): a C# one's,
+    /// or with `rust`, a Rust one's.
+    pub async fn start(
+        &self,
+        app: &AppHandle,
+        project: &str,
+        dir: PathBuf,
+        rust: bool,
+    ) -> Result<(), String> {
         if self.session_for(project).is_some() {
             return Ok(());
         }
@@ -100,6 +117,18 @@ impl CodeIntel {
             );
         };
         let result = async {
+            if rust {
+                let toolchain =
+                    rust::find(app).ok_or("Set up Rust first (Create → New mod → Rust).")?;
+                let exe = rust::analyzer(&toolchain).ok_or(
+                    "Code suggestions for Rust need rust-analyzer: choose Rust on the Create page and add what's missing.",
+                )?;
+                status("starting", "Reading your project…".to_owned());
+                let session =
+                    Session::spawn(app, rust::command(&toolchain, &exe), project, &dir, true)?;
+                session.initialize().await?;
+                return Ok::<_, String>(session);
+            }
             let sdk = dotnet::find(app).ok_or("Set up modding first.")?;
             let exe = tool_exe(app)?;
             if !exe.is_file()
@@ -119,7 +148,13 @@ impl CodeIntel {
                     .map_err(|e| e.to_string())??;
             }
             status("starting", "Reading your project…".to_owned());
-            let session = Session::spawn(app, &sdk, &exe, project, &dir)?;
+            let session = Session::spawn(
+                app,
+                dotnet::tool_command(app, &sdk, &exe),
+                project,
+                &dir,
+                false,
+            )?;
             session.initialize().await?;
             Ok::<_, String>(session)
         }
@@ -229,10 +264,23 @@ impl CodeIntel {
                     .unwrap_or(&label)
                     .to_owned();
                 let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(1) as u8;
-                let key = item.get("data").is_some().then(|| i.to_string());
-                if let Some(key) = &key {
-                    stored.insert(key.clone(), item);
-                }
+                // rust-analyzer sends the documentation along; csharp-ls on request.
+                let inline = [
+                    item.get("detail").and_then(Value::as_str),
+                    documentation(&item),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+                let key = if item.get("data").is_some() {
+                    stored.insert(i.to_string(), item);
+                    Some(i.to_string())
+                } else {
+                    (!inline.is_empty()).then(|| format!("{SCRIPT_DOC}{inline}"))
+                };
                 Some(Suggestion {
                     label,
                     kind,
@@ -259,13 +307,7 @@ impl CodeIntel {
             .get("detail")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let docs = match resolved.get("documentation") {
-            Some(Value::String(text)) => text.as_str(),
-            Some(Value::Object(doc)) => {
-                doc.get("value").and_then(Value::as_str).unwrap_or_default()
-            }
-            _ => "",
-        };
+        let docs = documentation(&resolved).unwrap_or_default();
         let text = [detail.trim(), docs.trim()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -281,6 +323,102 @@ impl CodeIntel {
         }
         Ok(())
     }
+
+    /// Tells the server a file was saved: rust-analyzer then runs `cargo check`.
+    pub fn saved(&self, project: &str, file: &str, text: &str) {
+        if let Some(session) = self.session_for(project)
+            && session.rust
+            && let Ok(uri) = session.sync(file, text)
+        {
+            let _ = session.notify(
+                "textDocument/didSave",
+                json!({ "textDocument": { "uri": uri } }),
+            );
+        }
+    }
+}
+
+/// A completion item's documentation, as text (it can be a string or markup).
+fn documentation(item: &Value) -> Option<&str> {
+    match item.get("documentation") {
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(Value::Object(doc)) => doc.get("value").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// rust-analyzer's settings: build for WebAssembly, check on save, and no suggestions the
+/// editor can't apply (snippets, automatic imports, postfix rewrites).
+fn rust_settings() -> Value {
+    json!({
+        "cargo": { "target": rust::TARGET, "buildScripts": { "enable": true } },
+        "checkOnSave": true,
+        "check": { "command": "check", "allTargets": false },
+        "procMacro": { "enable": true },
+        "files": { "watcher": "server" },
+        "completion": {
+            "callable": { "snippets": "none" },
+            "autoimport": { "enable": false },
+            "postfix": { "enable": false },
+            "snippets": { "custom": {} }
+        },
+        "diagnostics": { "enable": true },
+        "lens": { "enable": false },
+        "inlayHints": { "typeHints": { "enable": false }, "parameterHints": { "enable": false } }
+    })
+}
+
+// --- Script mods (Lua, Python): no server needed (scripts.rs and each language's module
+// check them and know the runtime's functions) ---
+
+/// A suggestion key starting with this carries the suggestion's documentation itself.
+pub const SCRIPT_DOC: &str = "scriptdoc:";
+
+/// For a script project, suggestions and error checks work right away.
+pub fn script_ready(app: &AppHandle, project: &str, language: Language) {
+    let _ = app.emit(
+        "code-status",
+        Status {
+            project,
+            state: "ready",
+            message: format!("Suggestions and error checks for {}.", language.name()),
+        },
+    );
+}
+
+/// Checks a script as it's typed, and sends its errors like the C# server's.
+pub fn script_check(app: &AppHandle, project: &str, file: &str, text: &str, language: Language) {
+    let problems = language
+        .check(text)
+        .into_iter()
+        .map(|e| LiveProblem {
+            line: e.line,
+            col: e.col,
+            severity: "error",
+            code: language.name().to_owned(),
+            message: e.message,
+        })
+        .collect();
+    let _ = app.emit(
+        "code-diagnostics",
+        Diagnostics {
+            project: project.to_owned(),
+            file: file.to_owned(),
+            problems,
+        },
+    );
+}
+
+/// A script's suggestions, shaped like the C# server's.
+pub fn script_suggestions(list: Vec<scripts::Suggestion>) -> Vec<Suggestion> {
+    list.into_iter()
+        .map(|(label, kind, insert, doc)| Suggestion {
+            label,
+            kind,
+            insert,
+            key: doc.map(|d| format!("{SCRIPT_DOC}{d}")),
+        })
+        .collect()
 }
 
 fn tool_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -322,12 +460,11 @@ fn install_tool(app: &AppHandle, sdk: &Sdk) -> Result<(), String> {
 impl Session {
     fn spawn(
         app: &AppHandle,
-        sdk: &Sdk,
-        exe: &Path,
+        mut command: std::process::Command,
         project: &str,
         dir: &Path,
+        rust: bool,
     ) -> Result<Arc<Self>, String> {
-        let mut command = dotnet::tool_command(app, sdk, exe);
         command
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -342,6 +479,8 @@ impl Session {
         let session = Arc::new(Self {
             project: project.to_owned(),
             dir: dir.to_owned(),
+            rust,
+            quiescent: AtomicBool::new(false),
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
@@ -363,13 +502,15 @@ impl Session {
                 "processId": std::process::id(),
                 "rootUri": root,
                 "workspaceFolders": [{ "uri": root, "name": self.project }],
+                "initializationOptions": if self.rust { rust_settings() } else { Value::Null },
                 "capabilities": {
                     "textDocument": {
                         "completion": { "completionItem": { "snippetSupport": false, "documentationFormat": ["plaintext"] } },
                         "publishDiagnostics": {},
-                        "synchronization": { "didSave": false }
+                        "synchronization": { "didSave": self.rust }
                     },
-                    "workspace": { "configuration": true, "workspaceFolders": true }
+                    "workspace": { "configuration": true, "workspaceFolders": true },
+                    "experimental": { "serverStatusNotification": self.rust }
                 }
             }),
             Duration::from_secs(60),
@@ -378,10 +519,21 @@ impl Session {
         self.notify("initialized", json!({}))
     }
 
-    /// Waits until the server has read the project. A symbol search waits for that
-    /// and then finds the project's classes; asking again covers a server that
-    /// answers early with nothing.
+    /// Waits until the server has read the project. rust-analyzer says so itself; for
+    /// csharp-ls, a symbol search waits for that and then finds the project's classes
+    /// (asking again covers a server that answers early with nothing).
     async fn wait_until_loaded(&self) {
+        if self.rust {
+            // The first time, it reads the standard library and builds the project's
+            // dependencies: give it a while.
+            for _ in 0..1200 {
+                if !self.is_alive() || self.quiescent.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            return;
+        }
         for _ in 0..20 {
             if !self.is_alive() {
                 return;
@@ -422,7 +574,7 @@ impl Session {
                 documents.insert(uri.clone(), (1, hash));
                 self.notify(
                     "textDocument/didOpen",
-                    json!({ "textDocument": { "uri": uri, "languageId": "csharp", "version": 1, "text": text } }),
+                    json!({ "textDocument": { "uri": uri, "languageId": if self.rust { "rust" } else { "csharp" }, "version": 1, "text": text } }),
                 )?;
             }
             Some((version, known)) if *known != hash => {
@@ -497,7 +649,12 @@ impl Session {
                             .pointer("/params/items")
                             .and_then(Value::as_array)
                             .map_or(0, Vec::len);
-                        Value::Array(vec![Value::Null; count])
+                        let setting = if self.rust {
+                            rust_settings()
+                        } else {
+                            Value::Null
+                        };
+                        Value::Array(vec![setting; count])
                     } else {
                         Value::Null
                     };
@@ -506,6 +663,29 @@ impl Session {
                 }
                 (None, Some("textDocument/publishDiagnostics")) => {
                     self.publish(&message["params"], app)
+                }
+                (None, Some("experimental/serverStatus")) => {
+                    let params = &message["params"];
+                    if params.get("health").and_then(Value::as_str) == Some("error") {
+                        // It couldn't read the project: say why, instead of suggesting nothing.
+                        let why = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .and_then(|m| m.lines().map(str::trim).find(|l| !l.is_empty()))
+                            .unwrap_or("rust-analyzer couldn't read the project.")
+                            .to_owned();
+                        let _ = app.emit(
+                            "code-status",
+                            Status {
+                                project: &self.project,
+                                state: "failed",
+                                message: why,
+                            },
+                        );
+                    }
+                    if params.get("quiescent").and_then(Value::as_bool) == Some(true) {
+                        self.quiescent.store(true, Ordering::Relaxed);
+                    }
                 }
                 _ => {}
             }

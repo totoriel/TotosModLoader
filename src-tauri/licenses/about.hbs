@@ -1,0 +1,14 @@
+Rust libraries built into Toto's Mod Loader, and their licenses.
+Made by cargo-about from src-tauri/licenses/ (README.md says how to refresh it): don't edit it by hand.
+
+{{#each overview}}- {{{name}}}: {{count}} {{#if (eq count 1)}}library{{else}}libraries{{/if}}
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+Used by: {{#each used_by}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/each}}
+================================================================================
+
+{{{text}}}
+{{/each}}

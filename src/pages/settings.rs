@@ -1,10 +1,12 @@
-//! Settings: where the game is installed.
+//! Settings: where the game is installed, the launcher's look, and the licenses
+//! of what the app ships.
 
 use leptos::{ev::MouseEvent, prelude::*, task::spawn_local};
 
 use crate::{
     components::PageHeader,
-    ipc::{self, GameInstall},
+    ipc::{self, GameInstall, Notice},
+    state::AppState,
 };
 
 #[component]
@@ -52,7 +54,8 @@ pub fn SettingsPage() -> impl IntoView {
     };
 
     view! {
-        <PageHeader title="Settings" subtitle="Game location and launcher preferences."/>
+        <PageHeader title="Settings" subtitle="Where the game is, and how the launcher looks."/>
+        <h2 class="group-title">"Game"</h2>
         <section class="card">
             <div class="setting-row">
                 <div class="setting-text">
@@ -139,6 +142,111 @@ pub fn SettingsPage() -> impl IntoView {
                     {move || if scanning.get() { "Scanning…" } else { "Scan again" }}
                 </button>
             </div>
+        </section>
+        <h2 class="group-title">"Appearance"</h2>
+        <Appearance/>
+        <h2 class="group-title">"About"</h2>
+        <Licenses/>
+    }
+}
+
+/// Light, dark, or the computer's own setting.
+#[component]
+fn Appearance() -> impl IntoView {
+    let state = AppState::get();
+    let choice = move || state.theme.get().unwrap_or_else(|| "system".to_owned());
+    view! {
+        <section class="card">
+            <div class="setting-row">
+                <div class="setting-text">
+                    <label class="setting-label" for="theme-select">"Theme"</label>
+                    <div class="setting-help">
+                        "System follows your computer's light or dark setting."
+                    </div>
+                </div>
+                <select
+                    id="theme-select"
+                    class="select"
+                    on:change=move |ev| {
+                        let value = event_target_value(&ev);
+                        state.set_theme((value != "system").then_some(value));
+                    }
+                >
+                    <option value="system" prop:selected=move || choice() == "system">"System"</option>
+                    <option value="light" prop:selected=move || choice() == "light">"Light"</option>
+                    <option value="dark" prop:selected=move || choice() == "dark">"Dark"</option>
+                </select>
+            </div>
+        </section>
+    }
+}
+
+/// "Open-source licenses": the app's own, and those of everything it ships, each one's
+/// full text a click away.
+#[component]
+fn Licenses() -> impl IntoView {
+    let notices = RwSignal::new(Vec::<Notice>::new());
+    // The one shown, and its text once loaded.
+    let open = RwSignal::new(None::<(String, Option<Result<String, String>>)>);
+    spawn_local(async move {
+        if let Ok(list) = ipc::licenses().await {
+            notices.set(list);
+        }
+    });
+    let toggle = move |id: String| {
+        if open.with_untracked(|o| o.as_ref().is_some_and(|(shown, _)| *shown == id)) {
+            open.set(None);
+            return;
+        }
+        open.set(Some((id.clone(), None)));
+        spawn_local(async move {
+            let text = ipc::license_text(&id).await;
+            open.update(|o| {
+                if let Some((shown, loaded)) = o
+                    && *shown == id
+                {
+                    *loaded = Some(text);
+                }
+            });
+        });
+    };
+    view! {
+        <section class="card licenses">
+            <div class="setting-row stacked">
+                <h3 class="setting-label">"Open-source licenses"</h3>
+                <div class="setting-help">
+                    "Toto's Mod Loader is free software under the GNU General Public License, version 3. "
+                    "It's made with, and ships, the work of many other people, under these licenses."
+                </div>
+            </div>
+            {move || notices.get().into_iter().map(|notice| {
+                let id = notice.id.clone();
+                let shown_id = notice.id.clone();
+                let is_open = move || open.with(|o| o.as_ref().is_some_and(|(shown, _)| *shown == shown_id));
+                let text_id = notice.id.clone();
+                view! {
+                    <div class="license-row">
+                        <div class="license-head">
+                            <div class="setting-text">
+                                <div class="license-title">{notice.title}</div>
+                                <div class="setting-help">{notice.what}</div>
+                            </div>
+                            <span class="badge">{notice.license}</span>
+                            <button class="button small" on:click=move |_| toggle(id.clone())>
+                                {move || if is_open() { "Hide" } else { "Show" }}
+                            </button>
+                        </div>
+                        {move || open.with(|o| match o {
+                            Some((shown, loaded)) if *shown == text_id => Some(match loaded {
+                                None => view! { <p class="setting-help">"Loading…"</p> }.into_any(),
+                                Some(Ok(text)) => view! { <pre class="license-text">{text.clone()}</pre> }.into_any(),
+                                Some(Err(e)) => view! { <p class="error-text">{e.clone()}</p> }.into_any(),
+                            }),
+                            _ => None,
+                        })}
+                    </div>
+                }
+            }).collect_view()}
         </section>
     }
 }

@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Checks the Python runtime outside the game, on .NET Framework with the same HarmonyX
+    and IronPython the game gets. Windows only: `dotnet run` here.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="HarmonyX" Version="2.9.0" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="IronPython" Version="3.4.2" />
+    <PackageReference Include="IronPython.StdLib" Version="3.4.2" ExcludeAssets="all" GeneratePathProperty="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The parts of the runtime that don't need Unity. -->
+    <Compile Include="../../shared/Types.cs;../../shared/Hooks.cs;../../shared/LineWriter.cs;../PyEngine.cs;../PyHooks.cs;../PyRoutines.cs;../PyShow.cs;../PyMembers.cs" />
+    <EmbeddedResource Include="../prelude.py" />
+  </ItemGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="TotosModLoader.Python.Tests.StdLibAttribute">
+      <_Parameter1>$(PkgIronPython_StdLib)\content\lib</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

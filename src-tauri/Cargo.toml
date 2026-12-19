@@ -32,6 +32,11 @@ rfd = { version = "0.18", default-features = false, features = ["common-controls
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "system-proxy"] }
 tokio = { version = "1", features = ["sync", "time"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Reads Lua mods: syntax errors, and Lua 5.3/5.4 rewritten for the runtime (MPL-2.0).
+full_moon = { version = "3.2", default-features = false, features = ["lua54"] }
+# Python mods' syntax check (Python 3; python.rs flags what IronPython 3.4 lacks).
+rustpython-parser = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }
+rustpython-ast = { version = "0.4", default-features = false, features = ["location", "num-bigint", "visitor"] }
 flate2 = "1"
 base64 = "0.23"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
@@ -49,5 +54,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
